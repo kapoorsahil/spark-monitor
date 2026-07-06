@@ -30,14 +30,22 @@ rows=$(ss -tlnpH 2>/dev/null | awk '{
 tmp=$(mktemp -d)
 
 # Build docker port→container map (runs once, synchronously before HTTP probes).
+# Tab-separated: port, container name, compose project, compose service.
+# A compose project named after a generic directory ("docker", "compose") is
+# replaced by the parent of the compose working dir (e.g. dify/docker -> dify).
 if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
   # Explicit host port bindings from docker ps
-  docker ps --format '{{.Names}}\t{{.Ports}}' 2>/dev/null | \
+  docker ps --format '{{.Names}}\t{{.Label "com.docker.compose.project"}}\t{{.Label "com.docker.compose.service"}}\t{{.Label "com.docker.compose.project.working_dir"}}\t{{.Ports}}' 2>/dev/null | \
     awk -F'\t' '{
-      name=$1; ports=$2;
+      name=$1; proj=$2; svc=$3; wd=$4; ports=$5;
+      if (proj == "docker" || proj == "compose") {
+        n = split(wd, parts, "/");
+        if (n >= 2 && parts[n-1] != "") proj = parts[n-1];
+      }
       while (match(ports, /[0-9]+->[0-9]+/)) {
         chunk = substr(ports, RSTART, RLENGTH); ports = substr(ports, RSTART+RLENGTH);
-        split(chunk, a, "->"); split(a[1], b, ":"); print b[length(b)], name
+        split(chunk, a, "->"); split(a[1], b, ":");
+        printf "%s\t%s\t%s\t%s\n", b[length(b)], name, proj, svc
       }
     }' > "$tmp/docker_ports"
   # Host-network containers: find --port N in their command
@@ -45,24 +53,44 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
     while read -r cname; do
       cmd=$(docker inspect --format '{{join .Config.Cmd " "}}' "$cname" 2>/dev/null)
       port=$(printf '%s' "$cmd" | grep -oE -- '--port [0-9]+' | grep -oE '[0-9]+$' | head -1)
-      [ -n "$port" ] && printf '%s %s\n' "$port" "$cname"
+      [ -n "$port" ] && printf '%s\t%s\t\t\n' "$port" "$cname"
     done >> "$tmp/docker_ports"
 fi
 
-# Format a docker container name into a human label.
+# Format a docker container into a human label. Args: name, compose project,
+# compose service.
 fmt_container() {
-  local n="$1"
+  local n="$1" proj="$2" svc="$3"
   case "$n" in
-    mcpo-*)     printf 'MCP · %s' "${n#mcpo-}";;
-    open-webui) printf 'Open WebUI';;
-    searxng)    printf 'SearXNG';;
-    *postgres*|*-pg|pg-*) printf 'PostgreSQL';;
-    *mysql*)    printf 'MySQL';;
-    *redis*)    printf 'Redis';;
-    *mongo*)    printf 'MongoDB';;
-    *)          printf '%s' "$n" | tr '-' ' ' | \
-                  awk '{for(i=1;i<=NF;i++){$i=toupper(substr($i,1,1)) substr($i,2)}; print}';;
+    mcpo-*)     printf 'MCP · %s' "${n#mcpo-}"; return;;
+    open-webui) printf 'Open WebUI'; return;;
+    searxng)    printf 'SearXNG'; return;;
+    *postgres*|*-pg|pg-*) printf 'PostgreSQL'; return;;
+    *mysql*)    printf 'MySQL'; return;;
+    *redis*)    printf 'Redis'; return;;
+    *mongo*)    printf 'MongoDB'; return;;
   esac
+  if [ -n "$proj" ] && [ -n "$svc" ]; then
+    printf '%s · %s' \
+      "$(printf '%s' "$proj" | awk '{print toupper(substr($0,1,1)) substr($0,2)}')" \
+      "$(printf '%s' "$svc" | tr '_' ' ')"
+    return
+  fi
+  # Strip the compose replica suffix (-1) before title-casing
+  printf '%s' "$n" | sed 's/-[0-9]*$//' | tr '-' ' ' | \
+    awk '{for(i=1;i<=NF;i++){$i=toupper(substr($i,1,1)) substr($i,2)}; print}'
+}
+
+# Walk up the process cwd, skipping generic directory names, to find the
+# project root.
+name_from_cwd() {
+  local d; d=$(cat "$tmp/${1}.cwd" 2>/dev/null)
+  while [ -n "$d" ] && [ "$d" != "/" ]; do
+    local b; b=$(basename "$d"); d=$(dirname "$d")
+    case "$b" in ''|.|src|dist|lib|app|server|backend|frontend|services|ui|bin|build|workspaces) ;;
+      *) printf '%s' "$b" && return;;
+    esac
+  done
 }
 
 # Derive a name from /proc/PID/cmdline when HTTP fingerprinting fails.
@@ -79,20 +107,32 @@ name_from_cmdline() {
   printf '%s' "$cl" | grep -q 'jupyter'  && printf 'Jupyter'  && return
   # Node/TS apps: directory of the main script, or cwd if script is in src/dist/etc
   if printf '%s' "$cl" | grep -qE '(^| )(node|/usr/bin/node) '; then
-    local script; script=$(printf '%s' "$cl" | grep -oE '[^ ]+\.(js|ts)' | grep -v node_modules | head -1)
+    local script; script=$(printf '%s' "$cl" | tr ' ' '\n' | grep -E '\.(mjs|cjs|js|ts)$' | grep -v node_modules | head -1)
     if [ -n "$script" ]; then
       local dir; dir=$(basename "$(dirname "$script")")
-      case "$dir" in .|bin|src|dist|lib|app) ;; *) printf '%s' "$dir" && return;; esac
+      case "$dir" in .|bin|src|dist|lib|app|scripts) ;; *) printf '%s' "$dir" && return;; esac
     fi
-    # Walk up the cwd, skipping generic directory names, to find the project root
-    local cwd_path; cwd_path=$(cat "$tmp/${1}.cwd" 2>/dev/null)
-    local d="$cwd_path"
-    while [ -n "$d" ] && [ "$d" != "/" ]; do
-      local b; b=$(basename "$d"); d=$(dirname "$d")
-      case "$b" in ''|.|src|dist|lib|app|server|backend|frontend|services|ui|bin|build) ;;
-        *) printf '%s' "$b" && return;;
+    name_from_cwd "$1"
+    return
+  fi
+  # Python apps: a distinctively named executable or script, else the cwd.
+  # Skips flags, flag values (digits, IPs), module specs (pkg.mod:app), and
+  # generic names like uvicorn/gunicorn/app/main.
+  if printf '%s' "$cl" | grep -qE '^[^ ]*(python[0-9.]*|uvicorn|gunicorn) '; then
+    local a eb
+    for a in $cl; do
+      case "$a" in -*|[0-9]*|*:*) continue;; esac
+      eb=$(basename "$a")
+      case "$eb" in
+        python*|uvicorn|gunicorn|app|main|run|server) continue;;
+        *.py) eb="${eb%.py}"
+              case "$eb" in app|main|run|server) continue;; esac
+              printf '%s' "$eb"; return;;
+        *) printf '%s' "$eb"; return;;
       esac
     done
+    name_from_cwd "$1"
+    return
   fi
 }
 
@@ -174,7 +214,10 @@ classify_group() {
   case "$cmd" in
     postgres|mysqld|redis*|mongod) echo data; return;;
     ollama) echo inference; return;;
-    *python*|*uvicorn*) echo inference; return;;
+  esac
+  # Agent runtimes (OpenHands and friends) belong on the Agents tab
+  case "$(cat "$tmp/${port}.cmdline" 2>/dev/null)" in
+    *openhands*|*agent-server*) echo orchestration; return;;
   esac
   [ "$http" = 1 ] && { echo ui; return; }
   echo service
@@ -191,9 +234,10 @@ while IFS='|' read -r port cmd net pid; do
 
   # 1. Docker container name (handles containers with no ss process info)
   if [ -f "$tmp/docker_ports" ]; then
-    dname=$(awk -v p="$port" '$1==p{print $2; exit}' "$tmp/docker_ports")
+    dline=$(awk -F'\t' -v p="$port" '$1==p{print; exit}' "$tmp/docker_ports")
+    dname=$(printf '%s' "$dline" | cut -f2)
     if [ -n "$dname" ]; then
-      formatted=$(fmt_container "$dname")
+      formatted=$(fmt_container "$dname" "$(printf '%s' "$dline" | cut -f3)" "$(printf '%s' "$dline" | cut -f4)")
       if [ -n "$formatted" ]; then
         name="$formatted"
         case "$dname" in
@@ -201,7 +245,7 @@ while IFS='|' read -r port cmd net pid; do
           open-webui|*webui*) group="ui";;
           searxng|whoogle) group="tools";;
           *postgres*|*pg*|*mysql*|*redis*|*mongo*) group="data";;
-          *) group="service";;
+          *) ;; # leave empty: classify_group puts HTTP services under ui
         esac
       fi
     fi
@@ -229,6 +273,14 @@ while IFS='|' read -r port cmd net pid; do
         else
           name="$title"; group="ui"; path="/"
         fi
+        # The same title on a second port is usually a reverse proxy or an
+        # internal helper behind one: prefer the process's own name.
+        if grep -qxF "$name" "$tmp/titles_seen" 2>/dev/null; then
+          cl_name=$(name_from_cmdline "$port")
+          [ -n "$cl_name" ] && name="$cl_name"
+        else
+          printf '%s\n' "$name" >> "$tmp/titles_seen"
+        fi
       fi
     fi
     # Any HTTP service that isn't a pure API (vLLM/Ollama) gets a clickable path,
@@ -243,6 +295,15 @@ while IFS='|' read -r port cmd net pid; do
   if [ -z "$name" ]; then
     cl_name=$(name_from_cmdline "$port")
     [ -n "$cl_name" ] && name="$cl_name"
+  fi
+
+  # 4. Well-known ports whose daemons run as root (no ss process info)
+  if [ -z "$name" ]; then
+    case "$port" in
+      3350) name="xrdp · sesman";;
+      3389) name="xrdp · RDP";;
+      5900|5901) name="VNC";;
+    esac
   fi
 
   [ -z "$name" ] && name="${cmd:-port $port}"
