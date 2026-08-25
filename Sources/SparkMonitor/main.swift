@@ -249,6 +249,29 @@ while IFS= read -r svc; do
   [ $first -eq 1 ] && first=0 || models_json="${models_json},"
   models_json="${models_json}{\"serviceId\":\"$(je "$id")\",\"hfModel\":\"$(je "$hf_model")\",\"servedName\":\"$(je "$served")\",\"description\":\"$(je "$desc")\",\"port\":$port,\"active\":$([ "$active" = "active" ] && echo true || echo false),\"kind\":\"$(je "$kind")\"}"
 done < <(systemctl --user list-unit-files 'vllm-*.service' --no-legend --no-pager 2>/dev/null | awk '{print $1}')
+# Also detect inference model containers (Docker)
+if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+  while IFS='|' read -r cname cstate; do
+    [ -z "$cname" ] && continue
+    case "$cname" in
+      *qwen*|*gemma*|*embed*|*rerank*|*sglang*|*vllm*) ;;
+      *) continue;;
+    esac
+    cport=0; chf_model=''; cserved=''
+    cmdline=$(docker inspect "$cname" --format '{{join .Config.Cmd " "}}' 2>/dev/null)
+    [ -z "$cmdline" ] && continue
+    cport=$(printf '%s' "$cmdline" | grep -oP '(?<=--port )[0-9]+')
+    [[ "$cport" =~ ^[0-9]+$ ]] || cport=0
+    chf_model=$(printf '%s' "$cmdline" | grep -oP '(?<=--model-path )\\S+')
+    cserved=$(printf '%s' "$cmdline" | grep -oP '(?<=--served-model-name )\\S+')
+    [ -z "$cserved" ] && cserved="$cname"
+    ckind=inference
+    printf '%s' "$cmdline" | grep -qiE 'embed|Embedding' && ckind=embed
+    printf '%s' "$cmdline" | grep -qiE 'rerank|bge-reranker' && ckind=rerank
+    [ $first -eq 1 ] && first=0 || models_json="${models_json},"
+    models_json="${models_json}{\"serviceId\":\"$(je "$cname")\",\"hfModel\":\"$(je "$chf_model")\",\"servedName\":\"$(je "$cserved")\",\"description\":\"$(je "docker: $cname")\",\"port\":$cport,\"active\":$([ "$cstate" = "running" ] && echo true || echo false),\"kind\":\"$(je "$ckind")\",\"runtime\":\"docker\"}"
+  done < <(docker ps -a --format '{{.Names}}|{{.State}}' 2>/dev/null | grep -iE 'qwen|gemma|embed|rerank|sglang|vllm')
+fi
 models_json="${models_json}]"
 litellm_s=$(systemctl --user is-active litellm.service 2>/dev/null); [ -z "$litellm_s" ] && litellm_s=inactive
 printf '{"gpu":%s,"stats":%s,"daily":%s,"models":%s,"litellm":"%s"}' \
@@ -366,6 +389,7 @@ struct ModelEntry: Codable, Identifiable {
     let port: Int
     let active: Bool
     let kind: String
+    let runtime: String?
     var id: String { serviceId }
 
     // Strip quantization suffixes for a clean display name.
@@ -512,8 +536,16 @@ final class Store: ObservableObject {
         modelStates[serviceId] = on
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
-            let action = on ? "start" : "stop"
-            _ = self.runSSHCmd("systemctl --user \(action) \(serviceId).service")
+            let model = (self.dashboardData?.models ?? []).first { $0.serviceId == serviceId }
+            let cmd: String
+            if model?.runtime == "docker" {
+                let action = on ? "start" : "stop"
+                cmd = "docker \(action) \(serviceId)"
+            } else {
+                let action = on ? "start" : "stop"
+                cmd = "systemctl --user \(action) \(serviceId).service"
+            }
+            _ = self.runSSHCmd(cmd)
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self.refreshStats() }
         }
     }
