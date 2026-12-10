@@ -13,17 +13,25 @@ PROBE_TIMEOUT="${SPARK_PROBE_TIMEOUT:-1.5}"
 
 json_escape() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
 
-# Listening TCP ports. Extracts port, short process name, bind accessibility, PID.
+# Listening TCP ports, one row per port: port|process|net|pid|tailscale.
+# A port can have several listeners (e.g. Tailscale Serve on the tailnet IP in
+# front of an app on 127.0.0.1), so merge them: the first listener that ss can
+# attribute supplies process and PID, net=1 if any listener is off-loopback,
+# tailscale=1 if one is bound to the tailscale interface.
 rows=$(ss -tlnpH 2>/dev/null | awk '{
-  split($4, a, ":"); p = a[length(a)];
+  split($4, a, ":"); p = a[length(a)] + 0;
+  if (p < 1 || p >= 32768 || p == 22 || p == 25 || p == 53 || p == 631 || p == 5353) next;
   addr = $4; sub(/:[^:]+$/, "", addr);
-  net = (addr == "127.0.0.1" || addr == "[::1]") ? 0 : 1;
   c = ""; if (match($0, /users:\(\("[^"]+"/)) c = substr($0, RSTART+9, RLENGTH-10);
   pid = ""; if (match($0, /pid=[0-9]+/)) pid = substr($0, RSTART+4, RLENGTH-4);
-  printf "%s|%s|%s|%s\n", p, c, net, pid
-}' | awk -F'|' '$1+0 >= 1 && $1+0 < 32768 && !seen[$1]++ &&
-    $1 != 22 && $1 != 25 && $1 != 53 && $1 != 631 && $1 != 5353' \
-  | sort -t'|' -k1,1n)
+  if (!(p in seen)) { seen[p] = 1; order[++n] = p }
+  if (addr != "127.0.0.1" && addr != "[::1]") net[p] = 1;
+  if (addr ~ /%tailscale/) ts[p] = 1;
+  if (pid != "" && !(p in pids)) { pids[p] = pid; cmds[p] = c }
+} END {
+  for (i = 1; i <= n; i++) { p = order[i]
+    printf "%s|%s|%s|%s|%s\n", p, cmds[p], (p in net) ? 1 : 0, pids[p], (p in ts) ? 1 : 0 }
+}' | sort -t'|' -k1,1n)
 
 [ -z "$rows" ] && { echo '[]'; exit 0; }
 
@@ -97,10 +105,12 @@ name_from_cwd() {
 name_from_cmdline() {
   local cl; cl=$(cat "$tmp/${1}.cmdline" 2>/dev/null) || return
   [ -z "$cl" ] && return
-  # vLLM: use --served-model-name alias
-  if printf '%s' "$cl" | grep -q 'vllm serve'; then
-    local m; m=$(printf '%s' "$cl" | grep -oE -- '--served-model-name [^ ]+' | awk '{print $2; exit}')
-    [ -n "$m" ] && printf 'vLLM · %s' "$m" || printf 'vLLM'
+  # Model servers: engine plus --served-model-name alias
+  local engine=""
+  case "$cl" in *"vllm serve"*) engine="vLLM";; *sglang*) engine="SGLang";; *llama-server*) engine="llama.cpp";; esac
+  if [ -n "$engine" ]; then
+    local m; m=$(printf '%s' "$cl" | grep -oE -- '--served-model-name[ =][^ ]+' | sed 's/^--served-model-name[ =]//' | head -1)
+    [ -n "$m" ] && printf '%s · %s' "$engine" "$m" || printf '%s' "$engine"
     return
   fi
   printf '%s' "$cl" | grep -q 'litellm'  && printf 'LiteLLM'  && return
@@ -136,17 +146,31 @@ name_from_cmdline() {
   fi
 }
 
-# Pre-write net files and cmdlines before parallel probing.
-while IFS='|' read -r port cmd net pid; do
+# Pre-write net files, cmdlines and systemd unit names before parallel probing.
+# ss only attributes sockets owned by this user; for root and container
+# processes (e.g. a vLLM in docker on the host network) fall back to the
+# process whose arguments say --port N.
+ps -eo pid=,args= 2>/dev/null > "$tmp/ps"
+while IFS='|' read -r port cmd net pid ts; do
   printf '%s' "$net" > "$tmp/${port}.net"
+  [ "$ts" = 1 ] && : > "$tmp/${port}.ts"
+  [ -z "$pid" ] && pid=$(awk -v p="$port" '$0 ~ ("--port[ =]" p "( |$)") { print $1; exit }' "$tmp/ps")
   if [ -n "$pid" ]; then
     tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null > "$tmp/${port}.cmdline"
     readlink "/proc/$pid/cwd" 2>/dev/null > "$tmp/${port}.cwd"
+    # Owning systemd unit's Description, minus any "(port …)" aside.
+    cg=$(cat "/proc/$pid/cgroup" 2>/dev/null)
+    unit=$(printf '%s' "$cg" | grep -oE '[^/]+\.service' | grep -v '^user@' | tail -1)
+    if [ -n "$unit" ]; then
+      case "$cg" in *user@*) scope=--user;; *) scope=--system;; esac
+      desc=$(systemctl "$scope" show -p Description --value "$unit" 2>/dev/null | sed 's/ *(.*)$//')
+      [ -n "$desc" ] && [ "$desc" != "$unit" ] && printf '%s' "$desc" > "$tmp/${port}.unit"
+    fi
   fi
 done <<< "$rows"
 
 # Parallel HTTP probes: root body, /v1/models, /api/tags.
-while IFS='|' read -r port cmd net pid; do
+while IFS='|' read -r port cmd net pid ts; do
   (
     curl -s -m "$PROBE_TIMEOUT" "http://127.0.0.1:$port/" 2>/dev/null \
       | head -c 16384 > "$tmp/${port}.body"
@@ -225,12 +249,13 @@ classify_group() {
 
 printf '['
 first=1
-while IFS='|' read -r port cmd net pid; do
+while IFS='|' read -r port cmd net pid ts; do
   [ -z "$port" ] && continue
 
   http=0; [ -f "$tmp/${port}.http" ] && http=1
   network=1; [ -f "$tmp/${port}.net" ] && network=$(cat "$tmp/${port}.net")
-  name=""; group=""; path=""; notes_override=""
+  cmdline=$(cat "$tmp/${port}.cmdline" 2>/dev/null)
+  name=""; group=""; path=""; notes_override=""; model_server=0
 
   # 1. Docker container name (handles containers with no ss process info)
   if [ -f "$tmp/docker_ports" ]; then
@@ -251,12 +276,24 @@ while IFS='|' read -r port cmd net pid; do
     fi
   fi
 
+  # 1b. A model server's own command line beats its container name, and works
+  # when its API needs a key (so /v1/models below answers 401).
+  case "$cmdline" in
+    *"vllm serve"*|*sglang*|*llama-server*)
+      name=$(name_from_cmdline "$port"); group="inference"; model_server=1;;
+  esac
+
   # 2. HTTP fingerprinting (overrides docker name if more specific)
-  if [ "$http" = 1 ]; then
+  if [ "$http" = 1 ] && [ "$model_server" = 0 ]; then
     if [ -f "$tmp/${port}.vllm" ]; then
-      model_id=$(grep -o '"id":"[^"]*"' "$tmp/${port}.vllm" 2>/dev/null | head -1 | cut -d'"' -f4)
-      name="${model_id:+vLLM · $model_id}"; name="${name:-vLLM}"
+      # Something OpenAI-compatible. Only call it vLLM when the process is
+      # unknown; a known process (a router or proxy) is named by step 3.
       group="inference"; path=""
+      case "$cmdline" in
+        *litellm*) name="LiteLLM";;
+        "") model_id=$(grep -o '"id":"[^"]*"' "$tmp/${port}.vllm" 2>/dev/null | head -1 | cut -d'"' -f4)
+            [ -z "$name" ] && { name="${model_id:+vLLM · $model_id}"; name="${name:-vLLM}"; };;
+      esac
     elif [ -f "$tmp/${port}.ollama" ]; then
       model_names=$(grep -o '"name":"[^"]*"' "$tmp/${port}.ollama" 2>/dev/null \
         | cut -d'"' -f4 | head -3 | paste -sd ',' - 2>/dev/null)
@@ -291,7 +328,15 @@ while IFS='|' read -r port cmd net pid; do
     [ "$network" = 0 ] && path=""
   fi
 
-  # 3. Cmdline-based name (for non-HTTP services or unnamed node apps)
+  # 3. The owning systemd unit's description, then the cmdline (for non-HTTP
+  # services or unnamed node apps)
+  # A unit listening on several ports keeps its description on the first one.
+  if [ -z "$name" ] && [ -s "$tmp/${port}.unit" ]; then
+    unit_desc=$(cat "$tmp/${port}.unit")
+    if ! grep -qxF "$unit_desc" "$tmp/units_seen" 2>/dev/null; then
+      name="$unit_desc"; printf '%s\n' "$unit_desc" >> "$tmp/units_seen"
+    fi
+  fi
   if [ -z "$name" ]; then
     cl_name=$(name_from_cmdline "$port")
     [ -n "$cl_name" ] && name="$cl_name"
@@ -304,6 +349,10 @@ while IFS='|' read -r port cmd net pid; do
       3389) name="xrdp · RDP";;
       5900|5901) name="VNC";;
     esac
+  fi
+  # Listener only on the tailnet with no local process: Tailscale Serve/Funnel
+  if [ -z "$name" ] && [ -z "$pid" ] && [ -f "$tmp/${port}.ts" ]; then
+    name="Tailscale Serve"; group="tools"
   fi
 
   [ -z "$name" ] && name="${cmd:-port $port}"
