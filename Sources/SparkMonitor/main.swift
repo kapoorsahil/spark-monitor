@@ -891,6 +891,19 @@ struct ModelEntry: Codable, Identifiable {
     var subtitle: String { "\(kindLabel) · port \(port)" }
 }
 
+// Live state of the main vLLM server, from the token tracker's /api/now (sampled every 2 s on the DGX).
+struct NowInfo: Codable {
+    var configured: Bool? = nil
+    var up: Bool? = nil
+    var model: String? = nil
+    var running: Int? = nil
+    var waiting: Int? = nil
+    var kvPct: Double? = nil
+    var tokPerSec: Double? = nil
+    var peak: Double? = nil
+    var series: [Double]? = nil
+}
+
 // MARK: - Helpers
 
 func fmtTokens(_ n: Int) -> String {
@@ -915,6 +928,9 @@ final class Store: ObservableObject {
     @Published var fetchingStats = false
     @Published var lastUpdate: Date?
     @Published var offlineSince: Date?
+    @Published var now: NowInfo?
+    // Set by the app delegate; the live card polls only while the panel is open.
+    var panelVisible = false
 
     // Wi-Fi link to the DGX occasionally misses a single SSH probe; require
     // consecutive failures before flipping the menu bar icon to offline.
@@ -1011,6 +1027,21 @@ final class Store: ObservableObject {
         return try? JSONDecoder().decode(DashStats.self, from: data)
     }
 
+    // MARK: Live
+
+    func refreshNow() {
+        guard let url = URL(string: "http://\(httpHost):3737/api/now") else { return }
+        var req = URLRequest(url: url); req.timeoutInterval = 3
+        URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
+            let info = data.flatMap { try? JSONDecoder().decode(NowInfo.self, from: $0) }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if let info { self.now = info }
+                else if self.now != nil { self.now = NowInfo(configured: true, up: false, model: self.now?.model) }
+            }
+        }.resume()
+    }
+
     // MARK: Model toggle
 
     func toggleModel(_ serviceId: String, on: Bool) {
@@ -1076,7 +1107,8 @@ struct TopTabBar: View {
     @Binding var active: Int
     private let tabs: [(icon: String, label: String)] = [
         ("gauge.with.dots.needle.50percent", "Dashboard"),
-        ("cpu",                              "Models & Services"),
+        ("cpu",                              "Models"),
+        ("square.stack.3d.up",               "Services"),
         ("photo",                            "Images"),
     ]
 
@@ -1171,8 +1203,21 @@ struct DashboardView: View {
     }
 
     var body: some View {
-        ScrollView {
+        ScrollView { content }
+            .task {
+                while !Task.isCancelled {
+                    if store.panelVisible { store.refreshNow() }
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                }
+            }
+    }
+
+    var content: some View {
             VStack(alignment: .leading, spacing: 14) {
+                if let now = store.now, now.configured ?? false {
+                    sectionLabel("LIVE")
+                    LiveCard(now: now)
+                }
                 sectionLabel("GPU")
                 HStack(spacing: 8) {
                     StatCard(icon: "cpu",            label: "Util",  value: gpu?.util  != nil ? "\(Int(gpu!.util!))" : "—",  unit: "%",  accent: Theme.green,  dim: gpu == nil)
@@ -1235,7 +1280,6 @@ struct DashboardView: View {
                 }
             }
             .padding(16)
-        }
     }
 
     @ViewBuilder
@@ -1305,132 +1349,6 @@ func memoryRisk(estimatedGB: Double, freeGB: Double) -> MemoryRisk {
 
 // MARK: - Models
 
-struct ModelCardView: View {
-    let hf: HFModel
-    let service: ModelEntry?
-    @ObservedObject var store: Store
-    @State private var hovered = false
-
-    private var isActive: Bool {
-        guard let svc = service else { return false }
-        return store.modelStates[svc.serviceId] ?? false
-    }
-
-    private var freeGPU: Double {
-        guard let g = store.dashboardData?.gpu,
-              let total = g.memTotalGB, let used = g.memUsedGB else { return 0 }
-        return total - used
-    }
-
-    private var risk: MemoryRisk {
-        if isActive { return .ok }
-        return memoryRisk(estimatedGB: hf.estimatedVRAM, freeGB: freeGPU)
-    }
-
-    private var accent: Color {
-        switch hf.typeTag {
-        case "Embed":  return Color(red: 0.55, green: 0.85, blue: 0.70)
-        case "Rerank": return Color(red: 0.80, green: 0.55, blue: 1.0)
-        default:       return Theme.green
-        }
-    }
-
-    private var symbol: String {
-        if let svc = service { return svc.symbol }
-        switch hf.typeTag {
-        case "Embed":  return "link"
-        case "Rerank": return "arrow.up.arrow.down"
-        case "VLM":    return "eye"
-        default:       return "cpu"
-        }
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 14) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 12)
-                        .fill(accent.opacity(isActive ? 0.15 : 0.05))
-                    Image(systemName: symbol)
-                        .font(.system(size: 17, weight: .medium))
-                        .foregroundColor(accent.opacity(isActive ? 0.9 : 0.3))
-                }
-                .frame(width: 42, height: 42)
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(hf.shortName)
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundColor(isActive ? Theme.textPrimary : Theme.textMuted)
-                        .lineLimit(1)
-
-                    HStack(spacing: 4) {
-                        if let p = hf.paramTag { TagPill(label: p, color: Theme.textMuted) }
-                        if let q = hf.quantTag { TagPill(label: q, color: tagColor(for: q)) }
-                        TagPill(label: hf.typeTag, color: tagColor(for: hf.typeTag))
-                        if let d = hf.domainTag { TagPill(label: d, color: tagColor(for: d)) }
-                        ForEach(hf.extraTags, id: \.self) { t in
-                            TagPill(label: t, color: tagColor(for: t))
-                        }
-                    }
-                }
-
-                Spacer()
-
-                if let svc = service {
-                    Toggle("", isOn: Binding(
-                        get: { isActive },
-                        set: { store.toggleModel(svc.serviceId, on: $0) }
-                    ))
-                    .toggleStyle(.switch)
-                    .controlSize(.regular)
-                    .tint(Theme.green)
-                } else {
-                    Text("Downloaded")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundColor(Theme.textMuted.opacity(0.5))
-                }
-            }
-
-            HStack(spacing: 0) {
-                if let svc = service, svc.port > 0 {
-                    Text(isActive ? "Running · port \(svc.port)" : "Stopped")
-                        .font(.system(size: 11))
-                        .foregroundColor(isActive ? Theme.green.opacity(0.8) : Theme.textMuted.opacity(0.5))
-                }
-                if hf.sizeGB > 0 {
-                    if service != nil && (service!.port > 0) {
-                        Text(" · ")
-                            .font(.system(size: 11))
-                            .foregroundColor(Theme.textMuted.opacity(0.3))
-                    }
-                    Text(String(format: "%.1f GB", hf.sizeGB))
-                        .font(.system(size: 11))
-                        .foregroundColor(Theme.textMuted.opacity(0.5))
-                }
-                Spacer()
-                if !isActive && risk != .ok && hf.estimatedVRAM > 0 {
-                    HStack(spacing: 4) {
-                        Image(systemName: risk == .over ? "exclamationmark.triangle.fill" : "exclamationmark.triangle")
-                            .font(.system(size: 10))
-                        Text(risk == .over
-                             ? String(format: "Needs %.0fG, %.0fG free", hf.estimatedVRAM, freeGPU)
-                             : String(format: "~%.0fG of %.0fG free", hf.estimatedVRAM, freeGPU))
-                            .font(.system(size: 10))
-                    }
-                    .foregroundColor(risk.color)
-                }
-            }
-            .padding(.top, 6)
-            .padding(.leading, 56)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 11)
-        .background(RoundedRectangle(cornerRadius: 12).fill(hovered ? Theme.surfaceStrong : Theme.surface))
-        .onHover { hovered = $0 }
-        .animation(.easeOut(duration: 0.12), value: hovered)
-    }
-}
-
 struct LiveStat: View {
     let label: String
     let value: String
@@ -1455,14 +1373,12 @@ struct ThroughputTable: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            row(["", "avg tok/s", "decode", "1st token", "generated", "requests"], header: true)
+            row(["", "tok/s", "generated", "requests"], header: true)
             ForEach(windows) { w in
                 Rectangle().fill(Theme.divider).frame(height: 0.5)
                 row([
                     w.label,
-                    String(format: w.avgGenTokS < 10 ? "%.1f" : "%.0f", w.avgGenTokS),
-                    w.decodeTokS.map { String(format: "%.1f%@", $0, w.speedPartial ? "*" : "") } ?? "–",
-                    w.ttftSec.map { String(format: "%.1fs%@", $0, w.speedPartial ? "*" : "") } ?? "–",
+                    fmtRate(w.avgGenTokS),
                     fmtTokens(w.genTokens),
                     fmtTokens(w.requests),
                 ], header: false)
@@ -1576,276 +1492,12 @@ struct ServiceRow: View {
     }
 }
 
-struct RunningModelCard: View {
-    let model: RunningModel
-    let hf: HFModel?
-    @State private var hovered = false
-
-    private var statusColor: Color { model.healthy ? Theme.green : Theme.amber }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 14) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 12).fill(statusColor.opacity(0.15))
-                    Image(systemName: hf?.typeTag == "Embed" ? "link"
-                          : hf?.typeTag == "Rerank" ? "arrow.up.arrow.down" : "cpu")
-                        .font(.system(size: 17, weight: .medium))
-                        .foregroundColor(statusColor.opacity(0.9))
-                }
-                .frame(width: 42, height: 42)
-
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 6) {
-                        Text(model.name.isEmpty ? (hf?.shortName ?? model.engine) : model.name)
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundColor(Theme.textPrimary)
-                            .lineLimit(1)
-                        if let hf, hf.shortName != model.name {
-                            Text(hf.shortName)
-                                .font(.system(size: 11))
-                                .foregroundColor(Theme.textMuted)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                        }
-                    }
-                    HStack(spacing: 4) {
-                        TagPill(label: model.engine, color: Theme.textMuted)
-                        if let hf {
-                            if let p = hf.paramTag { TagPill(label: p, color: Theme.textMuted) }
-                            if let q = hf.quantTag { TagPill(label: q, color: tagColor(for: q)) }
-                            TagPill(label: hf.typeTag, color: tagColor(for: hf.typeTag))
-                        }
-                    }
-                }
-                Spacer()
-            }
-
-            HStack(spacing: 0) {
-                Text(verbatim: "\(model.healthy ? "Healthy" : "Not answering /health") · port \(model.port) · up \(fmtUptime(model.uptime))")
-                    .foregroundColor(statusColor.opacity(0.8))
-                Text(" · \(model.origin)")
-                    .foregroundColor(Theme.textMuted.opacity(0.6))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Spacer()
-            }
-            .font(.system(size: 11))
-            .padding(.top, 6)
-            .padding(.leading, 56)
-
-            if model.requestsRunning != nil {
-                HStack(spacing: 14) {
-                    LiveStat(label: "now", value: model.genTokS.map { String(format: "%.0f tok/s", $0) } ?? "–")
-                    LiveStat(label: "running", value: "\(model.requestsRunning ?? 0)")
-                    LiveStat(label: "waiting", value: "\(model.requestsWaiting ?? 0)",
-                             warn: (model.requestsWaiting ?? 0) > 0)
-                    LiveStat(label: "KV cache", value: String(format: "%.0f%%", (model.kvCache ?? 0) * 100),
-                             warn: (model.kvCache ?? 0) > 0.9)
-                }
-                .padding(.top, 8)
-                .padding(.leading, 56)
-            }
-            if model.decodeTokS != nil || model.ttftSec != nil {
-                Text("Since start: "
-                     + [model.decodeTokS.map { String(format: "%.1f tok/s per request", $0) },
-                        model.ttftSec.map { String(format: "first token %.1fs", $0) }]
-                        .compactMap { $0 }.joined(separator: " · "))
-                    .font(.system(size: 11))
-                    .foregroundColor(Theme.textMuted)
-                    .padding(.top, 4)
-                    .padding(.leading, 56)
-            }
-
-            if !model.aliases.isEmpty {
-                Text("LiteLLM: " + model.aliases.joined(separator: ", "))
-                    .font(.system(size: 11))
-                    .foregroundColor(Theme.textMuted)
-                    .lineLimit(2)
-                    .padding(.top, 3)
-                    .padding(.leading, 56)
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 11)
-        .background(RoundedRectangle(cornerRadius: 12).fill(hovered ? Theme.surfaceStrong : Theme.surface))
-        .onHover { hovered = $0 }
-        .animation(.easeOut(duration: 0.12), value: hovered)
-    }
-}
-
-struct ModelsView: View {
-    @ObservedObject var store: Store
-
-    private var vllmModels: [ModelEntry] { store.dashboardData?.models ?? [] }
-    private var running: [RunningModel] { store.dashboardData?.fleet?.running ?? [] }
-    private var windows: [UsageWindow] { store.dashboardData?.fleet?.windows ?? [] }
-    private var clients: [ClientUsage] { store.dashboardData?.fleet?.clients ?? [] }
-    // Downloaded models, minus the ones already listed under Serving.
-    private var hfModels: [HFModel] {
-        let serving = Set(running.map(\.repoId))
-        return (store.dashboardData?.hfModels ?? []).filter { !serving.contains($0.repoId) }
-    }
-
-    // Services in tab-group order (Apps, Models, MCP, ...), then by port.
-    private var sortedServices: [Service] {
-        let rank = Dictionary(uniqueKeysWithValues: groupOrder.enumerated().map { ($1.key, $0) })
-        return store.services.sorted {
-            let a = rank[$0.group] ?? 99, b = rank[$1.group] ?? 99
-            return a != b ? a < b : $0.port < $1.port
-        }
-    }
-
-    private func hfFor(_ m: RunningModel) -> HFModel? {
-        (store.dashboardData?.hfModels ?? []).first { $0.repoId == m.repoId }
-    }
-
-    private func serviceFor(_ hf: HFModel) -> ModelEntry? {
-        vllmModels.first(where: { $0.hfModel == hf.repoId })
-    }
-
-    private var sortedModels: [HFModel] {
-        hfModels.sorted { a, b in
-            let aHas = serviceFor(a) != nil
-            let bHas = serviceFor(b) != nil
-            if aHas != bHas { return aHas }
-            let aActive = serviceFor(a).map { store.modelStates[$0.serviceId] ?? false } ?? false
-            let bActive = serviceFor(b).map { store.modelStates[$0.serviceId] ?? false } ?? false
-            if aActive != bActive { return aActive }
-            return a.sizeGB > b.sizeGB
-        }
-    }
-
-    private var unlinkedServices: [ModelEntry] {
-        let all = store.dashboardData?.hfModels ?? []
-        return vllmModels.filter { svc in !all.contains(where: { $0.repoId == svc.hfModel }) }
-    }
-
-    var body: some View {
-        ScrollView { content }
-    }
-
-    // Panel content without the scroll view (also rendered by SPARK_SNAPSHOT).
-    var content: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if store.dashboardData == nil {
-                HStack { Spacer(); ProgressView().scaleEffect(0.8); Spacer() }
-                    .padding(.top, 30)
-            } else {
-                sectionLabel("SERVING")
-                if running.isEmpty {
-                    Text("No model server is running")
-                        .font(.system(size: 12))
-                        .foregroundColor(Theme.textMuted)
-                        .padding(.horizontal, 14).padding(.vertical, 8)
-                } else {
-                    VStack(spacing: 6) {
-                        ForEach(running) { m in RunningModelCard(model: m, hf: hfFor(m)) }
-                    }
-                }
-
-                if !windows.isEmpty {
-                    sectionLabel("THROUGHPUT")
-                    ThroughputTable(windows: windows)
-                    if windows.contains(where: { $0.decodeTokS == nil || $0.speedPartial }) {
-                        Text("avg = generated tokens ÷ window length. decode and 1st token come from vLLM samples taken each minute; * covers only part of the window, – means no samples yet.")
-                            .font(.system(size: 10))
-                            .foregroundColor(Theme.textMuted.opacity(0.7))
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-
-                if !clients.isEmpty {
-                    sectionLabel("CLIENTS · LAST 7 DAYS")
-                    VStack(spacing: 0) {
-                        ForEach(clients) { ClientRow(client: $0) }
-                    }
-                    .padding(.vertical, 4)
-                    .background(RoundedRectangle(cornerRadius: 12).fill(Theme.surface))
-                }
-
-                sectionLabel("ROUTER")
-                routerRow
-
-                if !store.services.isEmpty {
-                    sectionLabel("SERVICES")
-                    VStack(spacing: 0) {
-                        ForEach(sortedServices) { ServiceRow(svc: $0, store: store) }
-                    }
-                    .padding(.vertical, 4)
-                    .background(RoundedRectangle(cornerRadius: 12).fill(Theme.surface))
-                }
-
-                if !sortedModels.isEmpty || !unlinkedServices.isEmpty {
-                    sectionLabel("DOWNLOADED")
-                    VStack(spacing: 6) {
-                        ForEach(sortedModels) { hf in
-                            ModelCardView(hf: hf, service: serviceFor(hf), store: store)
-                        }
-                        ForEach(unlinkedServices) { svc in
-                            ModelCardView(
-                                hf: HFModel(repoId: svc.hfModel, arch: "", dtype: "", quantMethod: "", totalBytes: 0),
-                                service: svc,
-                                store: store
-                            )
-                        }
-                    }
-                }
-            }
-        }
-        .padding(16)
-    }
-
-    var routerRow: some View {
-        let isActive = store.modelStates["litellm"] ?? false
-        return HStack(spacing: 14) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 12)
-                    .fill(Color(red: 0.55, green: 0.75, blue: 1.0).opacity(isActive ? 0.15 : 0.05))
-                Image(systemName: "arrow.triangle.branch")
-                    .font(.system(size: 17, weight: .medium))
-                    .foregroundColor(Color(red: 0.55, green: 0.75, blue: 1.0).opacity(isActive ? 0.9 : 0.3))
-            }
-            .frame(width: 42, height: 42)
-
-            VStack(alignment: .leading, spacing: 3) {
-                Text("LiteLLM")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundColor(isActive ? Theme.textPrimary : Theme.textMuted)
-                Text("API router · port 8000")
-                    .font(.system(size: 11))
-                    .foregroundColor(Theme.textMuted)
-            }
-            Spacer()
-            Toggle("", isOn: Binding(
-                get: { isActive },
-                set: { store.toggleModel("litellm", on: $0) }
-            ))
-            .toggleStyle(.switch)
-            .controlSize(.regular)
-            .tint(Theme.green)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 11)
-        .background(RoundedRectangle(cornerRadius: 12).fill(Theme.surface))
-    }
-
-    @ViewBuilder
-    func sectionLabel(_ text: String) -> some View {
-        Text(text)
-            .font(.system(size: 11, weight: .bold))
-            .tracking(1.0)
-            .foregroundColor(Theme.textMuted.opacity(0.7))
-            .padding(.top, 4)
-    }
-}
-
 // MARK: - PanelView
 
 struct PanelView: View {
     @ObservedObject var store: Store
+    @ObservedObject var images: ImageStore
     @State private var activeTab = 0
-    @StateObject private var images = ImageStore()
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1856,7 +1508,8 @@ struct PanelView: View {
             Group {
                 switch activeTab {
                 case 0: DashboardView(store: store)
-                case 1: ModelsView(store: store)
+                case 1: ModelsView(store: store, images: images)
+                case 2: ServicesView(store: store)
                 default: ImagesView(images: images)
                 }
             }
@@ -1941,10 +1594,12 @@ struct PanelView: View {
 
 // MARK: - App
 
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     let popover = NSPopover()
     let store = Store()
+    let images = ImageStore()
     var timer: Timer?
     var eventMonitor: Any?
     var cancellable: AnyCancellable?
@@ -1983,7 +1638,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ note: Notification) {
-        let hosting = NSHostingController(rootView: PanelView(store: store))
+        let hosting = NSHostingController(rootView: PanelView(store: store, images: images))
         hosting.sizingOptions = [.preferredContentSize]
         popover.contentViewController = hosting
         popover.behavior = .applicationDefined
@@ -2016,6 +1671,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             store.refresh()
             store.refreshStats()
+            store.panelVisible = true
+            store.refreshNow()
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             NSApp.activate(ignoringOtherApps: true)
             eventMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
@@ -2024,13 +1681,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    // Debug aid: SPARK_SNAPSHOT=/path.png renders the Models & Services tab
-    // once both scans have answered, writes it as a PNG and quits.
+    // Debug aid: SPARK_SNAPSHOT=/path.png renders one tab (SPARK_SNAPSHOT_TAB = dashboard, models
+    // or services; default models) once the scans have answered, writes it as a PNG and quits.
     private func snapshot(to path: String) {
+        let tab = ProcessInfo.processInfo.environment["SPARK_SNAPSHOT_TAB"] ?? "models"
+        store.refreshNow()
+        Task { await images.refreshModels() }
         Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] t in
-            guard let self, self.store.dashboardData != nil, !self.store.services.isEmpty else { return }
+            MainActor.assumeIsolated {
+            guard let self, self.store.dashboardData != nil, !self.store.services.isEmpty,
+                  self.store.now != nil, !self.images.models.isEmpty else { return }
             t.invalidate()
-            let renderer = ImageRenderer(content: ModelsView(store: self.store).content
+            let view: AnyView
+            switch tab {
+            case "dashboard": view = AnyView(DashboardView(store: self.store).content)
+            case "services": view = AnyView(ServicesView(store: self.store).content)
+            default: view = AnyView(ModelsView(store: self.store, images: self.images).content)
+            }
+            let renderer = ImageRenderer(content: view
                 .frame(width: 460).background(Theme.panel).environment(\.colorScheme, .dark))
             renderer.scale = 2
             if let img = renderer.nsImage, let tiff = img.tiffRepresentation,
@@ -2038,10 +1706,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 try? png.write(to: URL(fileURLWithPath: path))
             }
             NSApp.terminate(nil)
+            }
         }
     }
 
     func closePopover() {
+        store.panelVisible = false
         popover.performClose(nil)
         if let monitor = eventMonitor {
             NSEvent.removeMonitor(monitor)
@@ -2052,6 +1722,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
-let delegate = AppDelegate()
+let delegate = MainActor.assumeIsolated { AppDelegate() }
 app.delegate = delegate
 app.run()

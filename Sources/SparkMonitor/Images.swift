@@ -81,7 +81,10 @@ final class ImageStore: ObservableObject {
 
     // MARK: Switching
 
-    func turnOn(_ id: String, stopFirst: [String] = []) {
+    func turnOn(_ id: String, stopFirst: [String] = []) { control(id, action: "start", stopFirst: stopFirst) }
+    func turnOff(_ id: String) { control(id, action: "stop") }
+
+    private func control(_ id: String, action: String, stopFirst: [String] = []) {
         guard !switching, models.contains(where: { $0.id == id }) else { return }
         switching = true; swap = nil; message = nil
         let ids = stopFirst.filter { s in models.contains { $0.id == s } }
@@ -89,7 +92,7 @@ final class ImageStore: ObservableObject {
         // Model ids come from the tracker's fixed list ([a-z0-9-]), so they are safe inside the quoted command.
         let cmd = "T=$(grep '^MONITOR_CONTROL_TOKEN=' ~/Developer/Projects/dgx-token-tracker/.env | cut -d= -f2-); " +
             "curl -s -m 150 -w '\\n%{http_code}' -X POST -H \"X-Control-Token: $T\" -H 'Content-Type: application/json' " +
-            "-d '\(body)' http://127.0.0.1:3737/api/models/\(id)/start"
+            "-d '\(body)' http://127.0.0.1:3737/api/models/\(id)/\(action)"
         let host = sshHost
         Task {
             let out = await Task.detached { runSSH(host: host, command: cmd, timeout: 180) }.value
@@ -107,7 +110,7 @@ final class ImageStore: ObservableObject {
                 swap = SwapRequest(modelId: id, stopIds: must.compactMap { $0["id"] as? String },
                                    names: "\(label) needs \(names) stopped first.")
             } else if code != "200" {
-                message = "Could not start: " + ((obj?["error"] as? String) ?? (out == nil ? "SSH failed" : "HTTP \(code)"))
+                message = "Could not \(action): " + ((obj?["error"] as? String) ?? (out == nil ? "SSH failed" : "HTTP \(code)"))
             }
             await refreshModels()
         }
