@@ -1077,6 +1077,7 @@ struct TopTabBar: View {
     private let tabs: [(icon: String, label: String)] = [
         ("gauge.with.dots.needle.50percent", "Dashboard"),
         ("cpu",                              "Models & Services"),
+        ("photo",                            "Images"),
     ]
 
     var body: some View {
@@ -1844,6 +1845,7 @@ struct ModelsView: View {
 struct PanelView: View {
     @ObservedObject var store: Store
     @State private var activeTab = 0
+    @StateObject private var images = ImageStore()
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1854,7 +1856,8 @@ struct PanelView: View {
             Group {
                 switch activeTab {
                 case 0: DashboardView(store: store)
-                default: ModelsView(store: store)
+                case 1: ModelsView(store: store)
+                default: ImagesView(images: images)
                 }
             }
             .frame(height: 420)
