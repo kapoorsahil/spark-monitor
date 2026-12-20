@@ -1,9 +1,10 @@
 import SwiftUI
 import AppKit
 
-// Image generation through LiteLLM (img-qwen, img-h3), sent via the token tracker's proxy on :8001 so each
-// image is counted in its /api/images. On/off state comes from the tracker's /api/models on :3737; switching
-// goes through that API too, but over SSH so the control token stays on the DGX.
+// The image models (img-qwen, img-h3) are used by other clients through LiteLLM on :8001; this tab only
+// watches them. On/off state comes from the tracker's /api/models on :3737 and switching goes through that
+// API over SSH, so the control token stays on the DGX. Usage and the gallery come from /api/images, fed by
+// the proxy, which keeps a copy and a thumbnail of every image it passes.
 
 struct ImageModelInfo: Codable, Identifiable {
     let id: String
@@ -22,11 +23,6 @@ private struct ModelsReply: Codable {
     let busy: String?
 }
 
-private struct GenReply: Codable {
-    struct Item: Codable { let b64_json: String }
-    let data: [Item]
-}
-
 struct ImageModelStats: Codable {
     let model: String?
     let today: Int
@@ -35,11 +31,31 @@ struct ImageModelStats: Codable {
     let avgSec: Double?
 }
 
+struct ImageClient: Codable, Identifiable {
+    let client: String
+    let week: Int
+    let lastAt: String?
+    var id: String { client }
+}
+
+struct RecentImage: Codable, Identifiable {
+    let id: String
+    let ts: String
+    let model: String?
+    let client: String?
+    let size: String?
+    let seconds: Double?
+    let prompt: String?
+}
+
 struct ImageStats: Codable {
     let today: Int
     let week: Int
     let total: Int
+    let avgSec: Double?
     let models: [ImageModelStats]
+    let clients: [ImageClient]?
+    let recent: [RecentImage]?
 }
 
 struct SwapRequest {
@@ -48,26 +64,13 @@ struct SwapRequest {
     let names: String
 }
 
-let imageSizes: [(label: String, value: String)] = [
-    ("Square", "1024x1024"),
-    ("Portrait", "832x1216"),
-    ("Landscape", "1216x832"),
-]
-
 @MainActor
 final class ImageStore: ObservableObject {
     @Published var models: [ImageModelInfo] = []
     @Published var busy: String?
-    @Published var selected = "img-qwen"
-    @Published var prompt = ""
-    @Published var size = "1024x1024"
-    @Published var seed = ""
-    @Published var generatingSince: Date?
     @Published var switching = false
     @Published var swap: SwapRequest?
     @Published var message: String?
-    @Published var current: URL?
-    @Published var recent: [URL] = []
     @Published var stats: ImageStats?
 
     let sshHost  = ProcessInfo.processInfo.environment["SPARK_HOST"] ?? "nvidia-dgx-spark"
@@ -76,14 +79,9 @@ final class ImageStore: ObservableObject {
     let outDir = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Pictures/Spark Images", isDirectory: true)
 
-    private var apiKey: String?
-    private var thumbs: [URL: NSImage] = [:]
-
-    init() { loadRecent() }
+    private var thumbs: [String: NSImage] = [:]
 
     var imageModels: [ImageModelInfo] { models.filter { $0.kind == "Image" } }
-    var selectedModel: ImageModelInfo? { models.first { $0.id == selected } }
-    var generating: Bool { generatingSince != nil }
 
     func refreshModels() async {
         guard let url = URL(string: "http://\(httpHost):3737/api/models") else { return }
@@ -101,8 +99,6 @@ final class ImageStore: ObservableObject {
               let reply = try? JSONDecoder().decode(ImageStats.self, from: data) else { return }
         stats = reply
     }
-
-    func stats(for id: String) -> ImageModelStats? { stats?.models.first { $0.model == id } }
 
     // MARK: Switching
 
@@ -141,106 +137,35 @@ final class ImageStore: ObservableObject {
         }
     }
 
-    // MARK: Generation
+    // MARK: Gallery
 
-    func generate() {
-        guard let model = selectedModel, model.state == "on", !generating else { return }
-        let text = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
-        message = nil
-        generatingSince = Date()
-        let seedValue = Int(seed.trimmingCharacters(in: .whitespaces))
-        let size = self.size
+    // A thumbnail is written a moment after its image, so a miss is not cached and the next look retries.
+    func thumbnail(_ id: String) async -> NSImage? {
+        if let t = thumbs[id] { return t }
+        guard let url = URL(string: "http://\(httpHost):3737/api/images/\(id).jpg"),
+              let (data, resp) = try? await URLSession.shared.data(from: url),
+              (resp as? HTTPURLResponse)?.statusCode == 200,
+              let img = NSImage(data: data) else { return nil }
+        thumbs[id] = img
+        return img
+    }
+
+    // Copies the full image to ~/Pictures/Spark Images on first open, then opens it in Preview.
+    func open(_ image: RecentImage) {
+        let file = outDir.appendingPathComponent(image.id + ".png")
+        if FileManager.default.fileExists(atPath: file.path) { NSWorkspace.shared.open(file); return }
+        guard let url = URL(string: "http://\(httpHost):3737/api/images/\(image.id).png") else { return }
         Task {
-            defer { generatingSince = nil }
             do {
-                let key = try await imageKey()
-                var payload: [String: Any] = ["model": model.id, "prompt": text, "size": size, "n": 1]
-                if let seedValue { payload["seed"] = seedValue }
-                guard let url = URL(string: "http://\(httpHost):8001/v1/images/generations") else { return }
-                let started = Date()
-                var req = URLRequest(url: url)
-                req.httpMethod = "POST"
-                req.timeoutInterval = 900
-                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-                req.httpBody = try JSONSerialization.data(withJSONObject: payload)
-                let (data, resp) = try await URLSession.shared.data(for: req)
-                let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
-                guard status == 200, let reply = try? JSONDecoder().decode(GenReply.self, from: data),
-                      let first = reply.data.first, let png = Data(base64Encoded: first.b64_json) else {
-                    if status == 401 { apiKey = nil }
-                    message = "Generation failed: " + (errorText(data) ?? "HTTP \(status)")
-                    return
-                }
-                let seconds = Date().timeIntervalSince(started)
-                let file = try save(png: png, model: model, prompt: text, size: size, seed: seedValue, seconds: seconds)
-                current = file
-                loadRecent()
-                message = String(format: "Done in %.0f s", seconds)
-                await refreshStats()
+                let (data, resp) = try await URLSession.shared.data(from: url)
+                guard (resp as? HTTPURLResponse)?.statusCode == 200 else { message = "Image is no longer on the DGX"; return }
+                try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+                try data.write(to: file)
+                NSWorkspace.shared.open(file)
             } catch {
-                message = "Generation failed: \(error.localizedDescription)"
+                message = "Could not open image: \(error.localizedDescription)"
             }
         }
-    }
-
-    private func imageKey() async throws -> String {
-        if let apiKey { return apiKey }
-        let host = sshHost
-        let out = await Task.detached {
-            runSSH(host: host, command: "cat ~/Developer/DGX/dgx-services/image/.litellm-image-key", timeout: 15)
-        }.value
-        guard let key = out?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty else {
-            throw NSError(domain: "SparkImages", code: 1,
-                          userInfo: [NSLocalizedDescriptionKey: "could not read the image key over SSH"])
-        }
-        apiKey = key
-        return key
-    }
-
-    // LiteLLM wraps errors as {"error": {"message": ...}}; the image server's own are {"detail": ...}.
-    private func errorText(_ data: Data) -> String? {
-        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
-        if let err = obj["error"] as? [String: Any], let msg = err["message"] { return "\(msg)" }
-        return obj["detail"].map { "\($0)" }
-    }
-
-    private func save(png: Data, model: ImageModelInfo, prompt: String, size: String, seed: Int?, seconds: Double?) throws -> URL {
-        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
-        let f = DateFormatter(); f.dateFormat = "yyyyMMdd-HHmmss"
-        let base = "\(f.string(from: Date()))-\(model.id)"
-        let file = outDir.appendingPathComponent(base + ".png")
-        try png.write(to: file)
-        let meta = "model: \(model.label)\nsize: \(size)\nseed: \(seed.map(String.init) ?? "random")\n" +
-            "seconds: \(seconds.map { String(format: "%.1f", $0) } ?? "?")\n\n\(prompt)\n"
-        try? meta.write(to: outDir.appendingPathComponent(base + ".txt"), atomically: true, encoding: .utf8)
-        return file
-    }
-
-    func promptFor(_ url: URL) -> String? {
-        guard let text = try? String(contentsOf: url.deletingPathExtension().appendingPathExtension("txt"), encoding: .utf8),
-              let range = text.range(of: "\n\n") else { return nil }
-        return String(text[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    func loadRecent() {
-        let files = (try? FileManager.default.contentsOfDirectory(at: outDir, includingPropertiesForKeys: nil)) ?? []
-        recent = Array(files.filter { $0.pathExtension == "png" }
-            .sorted { $0.lastPathComponent > $1.lastPathComponent }.prefix(12))
-        if current == nil { current = recent.first }
-    }
-
-    func thumbnail(_ url: URL) -> NSImage? {
-        if let t = thumbs[url] { return t }
-        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceThumbnailMaxPixelSize: 600,
-              ] as CFDictionary) else { return nil }
-        let img = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
-        thumbs[url] = img
-        return img
     }
 }
 
@@ -259,106 +184,115 @@ private func runSSH(host: String, command: String, timeout: TimeInterval) -> Str
     return String(data: data, encoding: .utf8)
 }
 
+private let isoParser: ISO8601DateFormatter = {
+    let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]; return f
+}()
+
+private func ago(_ iso: String?) -> String {
+    guard let iso, let d = isoParser.date(from: iso) else { return "" }
+    let s = Int(Date().timeIntervalSince(d))
+    if s < 60 { return "just now" }
+    if s < 3600 { return "\(s / 60) min ago" }
+    if s < 86400 { return "\(s / 3600) h ago" }
+    return "\(s / 86400) d ago"
+}
+
 // MARK: - View
 
 struct ImagesView: View {
     @ObservedObject var images: ImageStore
+    @State private var confirmStop: String?
+
+    private var recent: [RecentImage] { images.stats?.recent ?? [] }
+    private var clients: [ImageClient] { images.stats?.clients ?? [] }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                modelPicker
-                modelStatus
-                statsRow
-                promptBox
-                controls
-                if let msg = images.message {
-                    Text(msg)
-                        .font(.system(size: 12))
-                        .foregroundColor(msg.hasPrefix("Done") ? Theme.textMuted : Theme.red)
-                        .fixedSize(horizontal: false, vertical: true)
+        ScrollView { content }
+            .task {
+                while !Task.isCancelled {
+                    await images.refreshModels()
+                    await images.refreshStats()
+                    try? await Task.sleep(nanoseconds: 3_000_000_000)
                 }
-                result
-                recentStrip
             }
-            .padding(.horizontal, 18).padding(.vertical, 14)
-        }
-        .task {
-            while !Task.isCancelled {
-                await images.refreshModels()
-                await images.refreshStats()
-                try? await Task.sleep(nanoseconds: 3_000_000_000)
-            }
-        }
     }
 
-    private func stateColor(_ s: String) -> Color {
-        switch s {
-        case "on": return Theme.green
-        case "loading": return Theme.amber
-        case "failed", "missing": return Theme.red
-        default: return Theme.textMuted
-        }
-    }
-
-    var modelPicker: some View {
-        HStack(spacing: 8) {
+    var content: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            SectionLabel(text: "MODELS")
+            if images.models.isEmpty {
+                Text("Can't reach the DGX monitor on :3737.")
+                    .font(.system(size: 12)).foregroundColor(Theme.textMuted)
+                    .padding(.horizontal, 4)
+            }
             ForEach(images.imageModels) { m in
-                Button(action: { images.selected = m.id; images.swap = nil }) {
-                    HStack(spacing: 7) {
-                        Circle().fill(stateColor(m.state)).frame(width: 7, height: 7)
-                        Text(m.label).font(.system(size: 13, weight: images.selected == m.id ? .semibold : .regular))
-                    }
-                    .foregroundColor(images.selected == m.id ? Theme.textPrimary : Theme.textMuted)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 9)
-                    .background(RoundedRectangle(cornerRadius: 9)
-                        .fill(images.selected == m.id ? Theme.surfaceStrong : Theme.surface))
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
+                ManagedModelRow(model: m, live: nil, images: images, confirmStop: $confirmStop)
             }
-        }
-    }
+            notice
 
-    @ViewBuilder var modelStatus: some View {
-        if images.models.isEmpty {
-            Text("Can't reach the DGX monitor on :3737.")
-                .font(.system(size: 12)).foregroundColor(Theme.textMuted)
-        } else if let m = images.selectedModel {
-            if let swap = images.swap, swap.modelId == m.id {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(swap.names).font(.system(size: 12)).foregroundColor(Theme.amber)
-                        .fixedSize(horizontal: false, vertical: true)
-                    HStack {
-                        Button("Stop them and start \(m.label)") { images.turnOn(m.id, stopFirst: swap.stopIds) }
-                        Button("Cancel") { images.swap = nil }
-                    }.controlSize(.small)
+            if let st = images.stats {
+                SectionLabel(text: "USAGE")
+                HStack(spacing: 0) {
+                    statCell("\(st.today)", "today")
+                    statCell("\(st.week)", "7 days")
+                    statCell("\(st.total)", "all time")
+                    statCell(st.avgSec.map { String(format: "%.0f s", $0) } ?? "—", "per image")
                 }
+                .padding(.vertical, 10)
+                .background(RoundedRectangle(cornerRadius: 12).fill(Theme.surface))
+            }
+
+            if !clients.isEmpty {
+                SectionLabel(text: "CLIENTS", trailing: "last 7 days")
+                VStack(spacing: 0) {
+                    ForEach(clients) { c in
+                        HStack {
+                            Text(c.client).font(.system(size: 12)).foregroundColor(Theme.textPrimary).lineLimit(1)
+                            Spacer()
+                            Text(ago(c.lastAt)).font(.system(size: 11)).foregroundColor(Theme.textMuted)
+                            Text("\(c.week)").font(.system(size: 12, weight: .semibold).monospacedDigit())
+                                .foregroundColor(Theme.textPrimary).frame(minWidth: 28, alignment: .trailing)
+                        }
+                        .padding(.horizontal, 13).padding(.vertical, 6)
+                    }
+                }
+                .padding(.vertical, 4)
+                .background(RoundedRectangle(cornerRadius: 12).fill(Theme.surface))
+            }
+
+            SectionLabel(text: "RECENT", trailing: recent.isEmpty ? nil : "click to open")
+            if recent.isEmpty {
+                Text("No images kept yet. Clients generate through LiteLLM on :8001 with model img-qwen or img-h3, and each one shows up here.")
+                    .font(.system(size: 12)).foregroundColor(Theme.textMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 13).padding(.vertical, 10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 12).fill(Theme.surface))
             } else {
-                HStack(spacing: 8) {
-                    Text(statusText(m)).font(.system(size: 12)).foregroundColor(Theme.textMuted)
-                    Spacer()
-                    if images.switching || images.busy != nil {
-                        ProgressView().scaleEffect(0.5).frame(width: 16, height: 16)
-                    } else if m.state == "off" || m.state == "failed" {
-                        Button("Turn on") { images.turnOn(m.id) }.controlSize(.small)
-                    }
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 3), spacing: 8) {
+                    ForEach(recent) { RecentTile(image: $0, images: images) }
                 }
             }
         }
+        .padding(16)
     }
 
-    @ViewBuilder var statsRow: some View {
-        if let st = images.stats(for: images.selected) {
-            HStack(spacing: 0) {
-                statCell("\(st.today)", "today")
-                statCell("\(st.week)", "7 days")
-                statCell("\(st.total)", "all time")
-                statCell(st.avgSec.map { String(format: "%.0f s", $0) } ?? "—", "per image")
+    @ViewBuilder var notice: some View {
+        if let swap = images.swap {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(swap.names).font(.system(size: 12)).foregroundColor(Theme.amber)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Button("Stop them and start") { images.turnOn(swap.modelId, stopFirst: swap.stopIds) }
+                    Button("Cancel") { images.swap = nil }
+                }
+                .controlSize(.small)
             }
-            .padding(.vertical, 8)
-            .background(RoundedRectangle(cornerRadius: 9).fill(Theme.surface))
+            .padding(.horizontal, 4)
+        } else if let msg = images.message {
+            Text(msg).font(.system(size: 12)).foregroundColor(Theme.red)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 4)
         }
     }
 
@@ -369,99 +303,43 @@ struct ImagesView: View {
         }
         .frame(maxWidth: .infinity)
     }
+}
 
-    private func statusText(_ m: ImageModelInfo) -> String {
-        let load = m.id == "img-h3" ? "~13 min" : "~3 min"
-        switch m.state {
-        case "on": return m.id == "img-h3" ? "Ready · fixed 6 steps" : "Ready"
-        case "loading": return "Loading, takes \(load)"
-        case "failed": return "Failed to load, see docker logs \(m.id)"
-        case "missing": return "Container missing on the DGX"
-        default: return "Off · ~\(m.needGb) GB, loads in \(load)"
-        }
-    }
+private struct RecentTile: View {
+    let image: RecentImage
+    @ObservedObject var images: ImageStore
+    @State private var thumb: NSImage?
 
-    var promptBox: some View {
-        ZStack(alignment: .topLeading) {
-            if images.prompt.isEmpty {
-                Text("Describe the image…")
-                    .font(.system(size: 13)).foregroundColor(Theme.textMuted)
-                    .padding(.horizontal, 12).padding(.vertical, 9)
-            }
-            TextEditor(text: $images.prompt)
-                .font(.system(size: 13))
-                .scrollContentBackground(.hidden)
-                .padding(.horizontal, 7).padding(.vertical, 8)
-        }
-        .frame(height: 74)
-        .background(RoundedRectangle(cornerRadius: 9).fill(Theme.surface))
-    }
-
-    var controls: some View {
-        HStack(spacing: 10) {
-            Picker("", selection: $images.size) {
-                ForEach(imageSizes, id: \.value) { Text($0.label).tag($0.value) }
-            }
-            .labelsHidden().pickerStyle(.segmented).frame(width: 210)
-            TextField("Seed", text: $images.seed)
-                .textFieldStyle(.roundedBorder).frame(width: 64)
-            Spacer()
-            if let since = images.generatingSince {
-                TimelineView(.periodic(from: since, by: 1)) { ctx in
-                    HStack(spacing: 6) {
-                        ProgressView().scaleEffect(0.5).frame(width: 14, height: 14)
-                        Text("\(Int(ctx.date.timeIntervalSince(since))) s")
-                            .font(.system(size: 12, design: .monospaced)).foregroundColor(Theme.textMuted)
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Color.clear
+                .aspectRatio(1, contentMode: .fit)
+                .overlay {
+                    if let thumb {
+                        Image(nsImage: thumb).resizable().aspectRatio(contentMode: .fill)
+                    } else {
+                        Rectangle().fill(Theme.surface)
                     }
                 }
-            } else {
-                Button("Generate") { images.generate() }
-                    .keyboardShortcut(.return, modifiers: .command)
-                    .disabled(images.selectedModel?.state != "on"
-                              || images.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            Text("\(ago(image.ts)) · \(image.client ?? "?")")
+                .font(.system(size: 10)).foregroundColor(Theme.textMuted).lineLimit(1)
+        }
+        .contentShape(Rectangle())
+        .onTapGesture { images.open(image) }
+        .help(tooltip)
+        .task(id: image.id) {
+            for _ in 0..<5 where thumb == nil {
+                thumb = await images.thumbnail(image.id)
+                if thumb == nil { try? await Task.sleep(nanoseconds: 2_000_000_000) }
             }
         }
     }
 
-    @ViewBuilder var result: some View {
-        if let url = images.current, let img = images.thumbnail(url) {
-            VStack(alignment: .leading, spacing: 6) {
-                Image(nsImage: img)
-                    .resizable().aspectRatio(contentMode: .fit)
-                    .frame(maxWidth: .infinity, maxHeight: 240)
-                    .clipShape(RoundedRectangle(cornerRadius: 10))
-                    .onTapGesture { NSWorkspace.shared.open(url) }
-                    .help("Open in Preview")
-                HStack(spacing: 12) {
-                    Text(url.lastPathComponent).font(.system(size: 11)).foregroundColor(Theme.textMuted).lineLimit(1)
-                    Spacer()
-                    if let p = images.promptFor(url) {
-                        Button("Reuse prompt") { images.prompt = p }.buttonStyle(.link).font(.system(size: 11))
-                    }
-                    Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
-                        .buttonStyle(.link).font(.system(size: 11))
-                }
-            }
-        }
-    }
-
-    @ViewBuilder var recentStrip: some View {
-        if images.recent.count > 1 {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(images.recent, id: \.self) { url in
-                        if let t = images.thumbnail(url) {
-                            Image(nsImage: t)
-                                .resizable().aspectRatio(contentMode: .fill)
-                                .frame(width: 52, height: 52)
-                                .clipShape(RoundedRectangle(cornerRadius: 6))
-                                .overlay(RoundedRectangle(cornerRadius: 6)
-                                    .stroke(images.current == url ? Theme.green : Color.clear, lineWidth: 2))
-                                .onTapGesture { images.current = url }
-                        }
-                    }
-                }
-            }
-        }
+    private var tooltip: String {
+        var parts = [image.model ?? "", image.size ?? "", image.seconds.map { String(format: "%.0f s", $0) } ?? ""]
+            .filter { !$0.isEmpty }.joined(separator: " · ")
+        if let p = image.prompt, !p.isEmpty { parts += "\n\n" + p }
+        return parts
     }
 }
