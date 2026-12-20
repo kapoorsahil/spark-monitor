@@ -1487,7 +1487,13 @@ struct ServiceRow: View {
 struct PanelView: View {
     @ObservedObject var store: Store
     @ObservedObject var images: ImageStore
-    @State private var activeTab = 0
+    @State private var activeTab: Int
+
+    init(store: Store, images: ImageStore, initialTab: Int = 0) {
+        self.store = store
+        self.images = images
+        _activeTab = State(initialValue: initialTab)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1671,31 +1677,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    // Debug aid: SPARK_SNAPSHOT=/path.png renders one tab (SPARK_SNAPSHOT_TAB = dashboard, models
-    // or services; default models) once the scans have answered, writes it as a PNG and quits.
+    // Debug aid: SPARK_SNAPSHOT=/path.png renders the whole panel on one tab (SPARK_SNAPSHOT_TAB =
+    // dashboard, models, services or images; default models) once the scans have answered, writes it
+    // as a PNG and quits. It draws through an offscreen window, so switches render as real controls.
     private func snapshot(to path: String) {
-        let tab = ProcessInfo.processInfo.environment["SPARK_SNAPSHOT_TAB"] ?? "models"
+        let tabs = ["dashboard": 0, "models": 1, "services": 2, "images": 3]
+        let tab = tabs[ProcessInfo.processInfo.environment["SPARK_SNAPSHOT_TAB"] ?? "models"] ?? 1
+        store.panelVisible = true
         store.refreshNow()
-        Task { await images.refreshModels() }
+        Task { await images.refreshModels(); await images.refreshStats() }
         Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] t in
             MainActor.assumeIsolated {
             guard let self, self.store.dashboardData != nil, !self.store.services.isEmpty,
                   self.store.now != nil, !self.images.models.isEmpty else { return }
             t.invalidate()
-            let view: AnyView
-            switch tab {
-            case "dashboard": view = AnyView(DashboardView(store: self.store).content)
-            case "services": view = AnyView(ServicesView(store: self.store).content)
-            default: view = AnyView(ModelsView(store: self.store, images: self.images).content)
+            let hosting = NSHostingView(rootView: PanelView(store: self.store, images: self.images, initialTab: tab)
+                .environment(\.colorScheme, .dark))
+            let size = hosting.fittingSize
+            let window = NSWindow(contentRect: NSRect(origin: CGPoint(x: -10000, y: -10000), size: size),
+                                  styleMask: [.titled], backing: .buffered, defer: false)
+            window.appearance = NSAppearance(named: .darkAqua)
+            window.contentView = hosting
+            // A key window, or tinted switches draw in their inactive grey.
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                hosting.layoutSubtreeIfNeeded()
+                if let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) {
+                    hosting.cacheDisplay(in: hosting.bounds, to: rep)
+                    if let png = rep.representation(using: .png, properties: [:]) {
+                        try? png.write(to: URL(fileURLWithPath: path))
+                    }
+                }
+                NSApp.terminate(nil)
             }
-            let renderer = ImageRenderer(content: view
-                .frame(width: 460).background(Theme.panel).environment(\.colorScheme, .dark))
-            renderer.scale = 2
-            if let img = renderer.nsImage, let tiff = img.tiffRepresentation,
-               let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) {
-                try? png.write(to: URL(fileURLWithPath: path))
-            }
-            NSApp.terminate(nil)
             }
         }
     }
