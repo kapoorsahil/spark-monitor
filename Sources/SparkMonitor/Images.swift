@@ -1,9 +1,9 @@
 import SwiftUI
 import AppKit
 
-// Image generation against the DGX image servers (img-qwen :8890, img-h3 :8891). Their on/off state comes
-// from the token tracker's /api/models on :3737; switching goes through that API too, but over SSH so the
-// control token stays on the DGX.
+// Image generation through LiteLLM (img-qwen, img-h3), sent via the token tracker's proxy on :8001 so each
+// image is counted in its /api/images. On/off state comes from the tracker's /api/models on :3737; switching
+// goes through that API too, but over SSH so the control token stays on the DGX.
 
 struct ImageModelInfo: Codable, Identifiable {
     let id: String
@@ -25,7 +25,21 @@ private struct ModelsReply: Codable {
 private struct GenReply: Codable {
     struct Item: Codable { let b64_json: String }
     let data: [Item]
-    let seconds: Double?
+}
+
+struct ImageModelStats: Codable {
+    let model: String?
+    let today: Int
+    let week: Int
+    let total: Int
+    let avgSec: Double?
+}
+
+struct ImageStats: Codable {
+    let today: Int
+    let week: Int
+    let total: Int
+    let models: [ImageModelStats]
 }
 
 struct SwapRequest {
@@ -54,6 +68,7 @@ final class ImageStore: ObservableObject {
     @Published var message: String?
     @Published var current: URL?
     @Published var recent: [URL] = []
+    @Published var stats: ImageStats?
 
     let sshHost  = ProcessInfo.processInfo.environment["SPARK_HOST"] ?? "nvidia-dgx-spark"
     let httpHost = ProcessInfo.processInfo.environment["SPARK_HTTP_HOST"]
@@ -78,6 +93,16 @@ final class ImageStore: ObservableObject {
         models = reply.models
         busy = reply.busy
     }
+
+    func refreshStats() async {
+        guard let url = URL(string: "http://\(httpHost):3737/api/images") else { return }
+        var req = URLRequest(url: url); req.timeoutInterval = 4
+        guard let (data, _) = try? await URLSession.shared.data(for: req),
+              let reply = try? JSONDecoder().decode(ImageStats.self, from: data) else { return }
+        stats = reply
+    }
+
+    func stats(for id: String) -> ImageModelStats? { stats?.models.first { $0.model == id } }
 
     // MARK: Switching
 
@@ -130,9 +155,10 @@ final class ImageStore: ObservableObject {
             defer { generatingSince = nil }
             do {
                 let key = try await imageKey()
-                var payload: [String: Any] = ["prompt": text, "size": size, "n": 1]
+                var payload: [String: Any] = ["model": model.id, "prompt": text, "size": size, "n": 1]
                 if let seedValue { payload["seed"] = seedValue }
-                guard let url = URL(string: "http://\(httpHost):\(model.port)/v1/images/generations") else { return }
+                guard let url = URL(string: "http://\(httpHost):8001/v1/images/generations") else { return }
+                let started = Date()
                 var req = URLRequest(url: url)
                 req.httpMethod = "POST"
                 req.timeoutInterval = 900
@@ -144,14 +170,15 @@ final class ImageStore: ObservableObject {
                 guard status == 200, let reply = try? JSONDecoder().decode(GenReply.self, from: data),
                       let first = reply.data.first, let png = Data(base64Encoded: first.b64_json) else {
                     if status == 401 { apiKey = nil }
-                    let detail = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["detail"]
-                    message = "Generation failed: " + (detail.map { "\($0)" } ?? "HTTP \(status)")
+                    message = "Generation failed: " + (errorText(data) ?? "HTTP \(status)")
                     return
                 }
-                let file = try save(png: png, model: model, prompt: text, size: size, seed: seedValue, seconds: reply.seconds)
+                let seconds = Date().timeIntervalSince(started)
+                let file = try save(png: png, model: model, prompt: text, size: size, seed: seedValue, seconds: seconds)
                 current = file
                 loadRecent()
-                message = reply.seconds.map { String(format: "Done in %.0f s", $0) }
+                message = String(format: "Done in %.0f s", seconds)
+                await refreshStats()
             } catch {
                 message = "Generation failed: \(error.localizedDescription)"
             }
@@ -162,7 +189,7 @@ final class ImageStore: ObservableObject {
         if let apiKey { return apiKey }
         let host = sshHost
         let out = await Task.detached {
-            runSSH(host: host, command: "cat ~/Developer/DGX/dgx-services/image/.image-key", timeout: 15)
+            runSSH(host: host, command: "cat ~/Developer/DGX/dgx-services/image/.litellm-image-key", timeout: 15)
         }.value
         guard let key = out?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty else {
             throw NSError(domain: "SparkImages", code: 1,
@@ -170,6 +197,13 @@ final class ImageStore: ObservableObject {
         }
         apiKey = key
         return key
+    }
+
+    // LiteLLM wraps errors as {"error": {"message": ...}}; the image server's own are {"detail": ...}.
+    private func errorText(_ data: Data) -> String? {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        if let err = obj["error"] as? [String: Any], let msg = err["message"] { return "\(msg)" }
+        return obj["detail"].map { "\($0)" }
     }
 
     private func save(png: Data, model: ImageModelInfo, prompt: String, size: String, seed: Int?, seconds: Double?) throws -> URL {
@@ -235,6 +269,7 @@ struct ImagesView: View {
             VStack(alignment: .leading, spacing: 12) {
                 modelPicker
                 modelStatus
+                statsRow
                 promptBox
                 controls
                 if let msg = images.message {
@@ -251,6 +286,7 @@ struct ImagesView: View {
         .task {
             while !Task.isCancelled {
                 await images.refreshModels()
+                await images.refreshStats()
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
             }
         }
@@ -313,10 +349,31 @@ struct ImagesView: View {
         }
     }
 
+    @ViewBuilder var statsRow: some View {
+        if let st = images.stats(for: images.selected) {
+            HStack(spacing: 0) {
+                statCell("\(st.today)", "today")
+                statCell("\(st.week)", "7 days")
+                statCell("\(st.total)", "all time")
+                statCell(st.avgSec.map { String(format: "%.0f s", $0) } ?? "—", "per image")
+            }
+            .padding(.vertical, 8)
+            .background(RoundedRectangle(cornerRadius: 9).fill(Theme.surface))
+        }
+    }
+
+    private func statCell(_ value: String, _ label: String) -> some View {
+        VStack(spacing: 2) {
+            Text(value).font(.system(size: 15, weight: .semibold).monospacedDigit()).foregroundColor(Theme.textPrimary)
+            Text(label).font(.system(size: 10)).foregroundColor(Theme.textMuted)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
     private func statusText(_ m: ImageModelInfo) -> String {
         let load = m.id == "img-h3" ? "~13 min" : "~3 min"
         switch m.state {
-        case "on": return m.id == "img-h3" ? "Ready · ~42 s per image · fixed 6 steps" : "Ready · ~85 s per image"
+        case "on": return m.id == "img-h3" ? "Ready · fixed 6 steps" : "Ready"
         case "loading": return "Loading, takes \(load)"
         case "failed": return "Failed to load, see docker logs \(m.id)"
         case "missing": return "Container missing on the DGX"
