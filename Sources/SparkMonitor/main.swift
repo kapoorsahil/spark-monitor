@@ -1148,6 +1148,8 @@ struct StatCard: View {
     let unit: String
     var accent: Color = Theme.textMuted
     var dim: Bool = false
+    var bar: Double? = nil
+    var barColor: Color = Theme.green
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -1164,16 +1166,28 @@ struct StatCard: View {
                 Text(value)
                     .font(.system(size: 22, weight: .bold).monospacedDigit())
                     .foregroundColor(dim ? Theme.textMuted : Theme.textPrimary)
+                    .lineLimit(1).minimumScaleFactor(0.6)
+                    .layoutPriority(1)
                 if !unit.isEmpty {
                     Text(unit)
                         .font(.system(size: 12, weight: .medium))
                         .foregroundColor(Theme.textMuted)
+                        .lineLimit(1).fixedSize()
                 }
+            }
+            if let bar {
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color.white.opacity(0.06))
+                        Capsule().fill(barColor).frame(width: geo.size.width * bar)
+                    }
+                }
+                .frame(height: 4)
             }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(RoundedRectangle(cornerRadius: 12).fill(Theme.surface))
     }
 }
@@ -1203,7 +1217,8 @@ struct DashboardView: View {
     }
 
     var body: some View {
-        ScrollView { content }
+        content
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .task {
                 while !Task.isCancelled {
                     if store.panelVisible { store.refreshNow() }
@@ -1223,46 +1238,21 @@ struct DashboardView: View {
                     StatCard(icon: "cpu",            label: "Util",  value: gpu?.util  != nil ? "\(Int(gpu!.util!))" : "—",  unit: "%",  accent: Theme.green,  dim: gpu == nil)
                     StatCard(icon: "thermometer",    label: "Temp",  value: gpu?.temp  != nil ? "\(Int(gpu!.temp!))" : "—",  unit: "°C", accent: Theme.amber,  dim: gpu == nil)
                     StatCard(icon: "bolt.fill",      label: "Power", value: gpu?.power != nil ? String(format: "%.0f", gpu!.power!) : "—", unit: "W", accent: Color(red: 0.55, green: 0.75, blue: 1.0), dim: gpu == nil)
+                    StatCard(icon: "memorychip",     label: "Mem",   value: gpu?.memUsedGB != nil ? String(format: "%.0f", gpu!.memUsedGB!) : "—",
+                             unit: "GB",
+                             accent: memColor, dim: gpu?.memUsedGB == nil,
+                             bar: gpu?.memUsedGB != nil ? memFraction : nil, barColor: memColor)
                 }
-
-                if let used = gpu?.memUsedGB, let total = gpu?.memTotalGB {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            HStack(spacing: 5) {
-                                Image(systemName: "memorychip")
-                                    .font(.system(size: 12))
-                                    .foregroundColor(memColor.opacity(0.8))
-                                Text("MEMORY")
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .tracking(0.6)
-                                    .foregroundColor(Theme.textMuted)
-                            }
-                            Spacer()
-                            Text(String(format: "%.1f / %.0f GB", used, total))
-                                .font(.system(size: 13, weight: .medium).monospacedDigit())
-                                .foregroundColor(Theme.textPrimary)
-                        }
-                        GeometryReader { geo in
-                            ZStack(alignment: .leading) {
-                                RoundedRectangle(cornerRadius: 4).fill(Color.white.opacity(0.06))
-                                RoundedRectangle(cornerRadius: 4).fill(memColor)
-                                    .frame(width: geo.size.width * memFraction)
-                            }
-                        }
-                        .frame(height: 6)
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 12)
-                    .background(RoundedRectangle(cornerRadius: 12).fill(Theme.surface))
-                }
+                .fixedSize(horizontal: false, vertical: true)
 
                 sectionLabel("TOKENS")
-                LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible())], spacing: 8) {
-                    StatCard(icon: "sun.max",                      label: "Today",    value: fmtTokens(todayGen),                                unit: "gen",  accent: Theme.green,   dim: todayGen == 0)
-                    StatCard(icon: "calendar",                     label: "7 days",   value: fmtTokens(gen7),                                    unit: "gen",  accent: Theme.amber,   dim: gen7 == 0)
-                    StatCard(icon: "chart.line.uptrend.xyaxis",   label: "All-time", value: fmtTokens(tokens?.totalGen ?? 0),                    unit: "gen",  accent: Color(red: 0.55, green: 0.75, blue: 1.0), dim: tokens == nil)
+                HStack(spacing: 8) {
+                    StatCard(icon: "sun.max",                      label: "Today",    value: fmtTokens(todayGen),                                unit: "",  accent: Theme.green,   dim: todayGen == 0)
+                    StatCard(icon: "calendar",                     label: "7 days",   value: fmtTokens(gen7),                                    unit: "",  accent: Theme.amber,   dim: gen7 == 0)
+                    StatCard(icon: "chart.line.uptrend.xyaxis",   label: "All",      value: fmtTokens(tokens?.totalGen ?? 0),                    unit: "",  accent: Color(red: 0.55, green: 0.75, blue: 1.0), dim: tokens == nil)
                     StatCard(icon: "bolt.horizontal",              label: "Cache",    value: tokens?.cacheHitRate != nil ? "\(tokens!.cacheHitRate!)" : "—", unit: "%", accent: Color(red: 0.80, green: 0.55, blue: 1.0), dim: tokens == nil)
                 }
+                .fixedSize(horizontal: false, vertical: true)
 
                 if store.dashboardData == nil {
                     HStack {
