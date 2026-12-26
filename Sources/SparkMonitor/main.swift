@@ -651,15 +651,34 @@ func iconName(for svc: Service) -> String {
 
 // MARK: - Dashboard Data
 
+struct MetricStat: Codable {
+    let label: String?
+    let unit: String?
+    let current: Double?
+    let min: Double?
+    let max: Double?
+    let avg: Double?
+    let p95: Double?
+    let total: Double?
+    let status: String?   // "ok", "warn", "crit"; nil when no threshold applies
+}
+
+// /api/gpu from dgx-token-tracker: each metric is an object (current, min, max, avg, p95, status) over `window`.
+// The computed properties keep the old flat names for the views.
 struct GPUInfo: Codable {
     let ok: Bool?
-    let name: String?
-    let util: Double?
-    let temp: Double?
-    let power: Double?
-    let clockMhz: Double?
-    let memUsedGB: Double?
-    let memTotalGB: Double?
+    let gpu: String?
+    let model: String?
+    let window: String?
+    let metrics: [String: MetricStat]?
+
+    var name: String? { gpu }
+    var util: Double? { metrics?["util"]?.current }
+    var temp: Double? { metrics?["temp"]?.current }
+    var power: Double? { metrics?["power"]?.current }
+    var clockMhz: Double? { metrics?["clockMhz"]?.current }
+    var memUsedGB: Double? { metrics?["memory"]?.current }
+    var memTotalGB: Double? { metrics?["memory"]?.total }
 }
 
 struct TokenStats: Codable {
@@ -1150,6 +1169,7 @@ struct StatCard: View {
     var dim: Bool = false
     var bar: Double? = nil
     var barColor: Color = Theme.green
+    var sub: String? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -1184,6 +1204,12 @@ struct StatCard: View {
                 }
                 .frame(height: 4)
             }
+            if let sub {
+                Text(sub)
+                    .font(.system(size: 10).monospacedDigit())
+                    .foregroundColor(Theme.textMuted)
+                    .lineLimit(1).minimumScaleFactor(0.7)
+            }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
@@ -1216,6 +1242,12 @@ struct DashboardView: View {
         memFraction > 0.85 ? Theme.red : memFraction > 0.65 ? Theme.amber : Theme.green
     }
 
+    // "40 to 95 (1h)": min and max of a metric over the tracker's window.
+    private func rangeSub(_ key: String, _ fmt: String) -> String? {
+        guard let m = gpu?.metrics?[key], let lo = m.min, let hi = m.max else { return nil }
+        return String(format: fmt, lo) + " to " + String(format: fmt, hi) + " (" + (gpu?.window ?? "1h") + ")"
+    }
+
     var body: some View {
         content
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -1235,13 +1267,14 @@ struct DashboardView: View {
                 }
                 sectionLabel("GPU")
                 HStack(spacing: 8) {
-                    StatCard(icon: "cpu",            label: "Util",  value: gpu?.util  != nil ? "\(Int(gpu!.util!))" : "—",  unit: "%",  accent: Theme.green,  dim: gpu == nil)
-                    StatCard(icon: "thermometer",    label: "Temp",  value: gpu?.temp  != nil ? "\(Int(gpu!.temp!))" : "—",  unit: "°C", accent: Theme.amber,  dim: gpu == nil)
-                    StatCard(icon: "bolt.fill",      label: "Power", value: gpu?.power != nil ? String(format: "%.0f", gpu!.power!) : "—", unit: "W", accent: Color(red: 0.55, green: 0.75, blue: 1.0), dim: gpu == nil)
+                    StatCard(icon: "cpu",            label: "Util",  value: gpu?.util  != nil ? "\(Int(gpu!.util!))" : "—",  unit: "%",  accent: Theme.green,  dim: gpu == nil, sub: rangeSub("util", "%.0f"))
+                    StatCard(icon: "thermometer",    label: "Temp",  value: gpu?.temp  != nil ? "\(Int(gpu!.temp!))" : "—",  unit: "°C", accent: Theme.amber,  dim: gpu == nil, sub: rangeSub("temp", "%.0f"))
+                    StatCard(icon: "bolt.fill",      label: "Power", value: gpu?.power != nil ? String(format: "%.0f", gpu!.power!) : "—", unit: "W", accent: Color(red: 0.55, green: 0.75, blue: 1.0), dim: gpu == nil, sub: rangeSub("power", "%.0f"))
                     StatCard(icon: "memorychip",     label: "Mem",   value: gpu?.memUsedGB != nil ? String(format: "%.0f", gpu!.memUsedGB!) : "—",
                              unit: "GB",
                              accent: memColor, dim: gpu?.memUsedGB == nil,
-                             bar: gpu?.memUsedGB != nil ? memFraction : nil, barColor: memColor)
+                             bar: gpu?.memUsedGB != nil ? memFraction : nil, barColor: memColor,
+                             sub: rangeSub("memory", "%.0f"))
                 }
                 .fixedSize(horizontal: false, vertical: true)
 
