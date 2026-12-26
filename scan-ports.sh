@@ -169,6 +169,13 @@ while IFS='|' read -r port cmd net pid ts; do
   fi
 done <<< "$rows"
 
+# Bearer token for authenticated API probes (LiteLLM rejects and error-logs
+# unauthenticated /v1/models hits). SPARK_API_KEY wins; otherwise pick up the
+# LiteLLM master key if this host has one.
+if [ -z "$SPARK_API_KEY" ] && [ -r "$HOME/Developer/DGX/dgx-fleet/services/litellm/.env" ]; then
+  SPARK_API_KEY=$(. "$HOME/Developer/DGX/dgx-fleet/services/litellm/.env" 2>/dev/null; printf '%s' "$LITELLM_MASTER_KEY")
+fi
+
 # Parallel HTTP probes: root body, /v1/models, /api/tags.
 while IFS='|' read -r port cmd net pid ts; do
   (
@@ -180,7 +187,7 @@ while IFS='|' read -r port cmd net pid ts; do
       rm -f "$tmp/${port}.body"
     fi
     if [ -f "$tmp/${port}.http" ]; then
-      models=$(curl -s -m 1 "http://127.0.0.1:$port/v1/models" 2>/dev/null)
+      models=$(curl -s -m 1 ${SPARK_API_KEY:+-H "Authorization: Bearer $SPARK_API_KEY"} "http://127.0.0.1:$port/v1/models" 2>/dev/null)
       printf '%s' "$models" | grep -q '"object"[[:space:]]*:[[:space:]]*"list"' && \
         printf '%s' "$models" > "$tmp/${port}.vllm"
       tags=$(curl -s -m 1 "http://127.0.0.1:$port/api/tags" 2>/dev/null)
