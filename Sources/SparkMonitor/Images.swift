@@ -1,10 +1,8 @@
 import SwiftUI
-import AppKit
 
-// The image models (img-qwen, img-h3) are used by other clients through LiteLLM on :8001; this tab only
-// watches them. On/off state comes from the tracker's /api/models on :3737 and switching goes through that
-// API over SSH, so the control token stays on the DGX. Usage and the gallery come from /api/images, fed by
-// the proxy, which keeps a copy and a thumbnail of every image it passes.
+// The models the DGX monitor can switch, shown on the Control tab. On/off state
+// comes from the tracker's /api/models on :3737 and switching goes through that API over SSH, so the
+// control token stays on the DGX.
 
 struct ImageModelInfo: Codable, Identifiable {
     let id: String
@@ -23,41 +21,6 @@ private struct ModelsReply: Codable {
     let busy: String?
 }
 
-struct ImageModelStats: Codable {
-    let model: String?
-    let today: Int
-    let week: Int
-    let total: Int
-    let avgSec: Double?
-}
-
-struct ImageClient: Codable, Identifiable {
-    let client: String
-    let week: Int
-    let lastAt: String?
-    var id: String { client }
-}
-
-struct RecentImage: Codable, Identifiable {
-    let id: String
-    let ts: String
-    let model: String?
-    let client: String?
-    let size: String?
-    let seconds: Double?
-    let prompt: String?
-}
-
-struct ImageStats: Codable {
-    let today: Int
-    let week: Int
-    let total: Int
-    let avgSec: Double?
-    let models: [ImageModelStats]
-    let clients: [ImageClient]?
-    let recent: [RecentImage]?
-}
-
 struct SwapRequest {
     let modelId: String
     let stopIds: [String]
@@ -68,20 +31,14 @@ struct SwapRequest {
 final class ImageStore: ObservableObject {
     @Published var models: [ImageModelInfo] = []
     @Published var busy: String?
+    var main: ImageModelInfo? { models.first { $0.kind == "LLM" } }
     @Published var switching = false
     @Published var swap: SwapRequest?
     @Published var message: String?
-    @Published var stats: ImageStats?
 
     let sshHost  = ProcessInfo.processInfo.environment["SPARK_HOST"] ?? "nvidia-dgx-spark"
     let httpHost = ProcessInfo.processInfo.environment["SPARK_HTTP_HOST"]
         ?? ProcessInfo.processInfo.environment["SPARK_HOST"] ?? "nvidia-dgx-spark"
-    let outDir = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Pictures/Spark Images", isDirectory: true)
-
-    private var thumbs: [String: NSImage] = [:]
-
-    var imageModels: [ImageModelInfo] { models.filter { $0.kind == "Image" } }
 
     func refreshModels() async {
         guard let url = URL(string: "http://\(httpHost):3737/api/models") else { return }
@@ -90,14 +47,6 @@ final class ImageStore: ObservableObject {
               let reply = try? JSONDecoder().decode(ModelsReply.self, from: data) else { return }
         models = reply.models
         busy = reply.busy
-    }
-
-    func refreshStats() async {
-        guard let url = URL(string: "http://\(httpHost):3737/api/images") else { return }
-        var req = URLRequest(url: url); req.timeoutInterval = 4
-        guard let (data, _) = try? await URLSession.shared.data(for: req),
-              let reply = try? JSONDecoder().decode(ImageStats.self, from: data) else { return }
-        stats = reply
     }
 
     // MARK: Switching
@@ -136,37 +85,6 @@ final class ImageStore: ObservableObject {
             await refreshModels()
         }
     }
-
-    // MARK: Gallery
-
-    // A thumbnail is written a moment after its image, so a miss is not cached and the next look retries.
-    func thumbnail(_ id: String) async -> NSImage? {
-        if let t = thumbs[id] { return t }
-        guard let url = URL(string: "http://\(httpHost):3737/api/images/\(id).jpg"),
-              let (data, resp) = try? await URLSession.shared.data(from: url),
-              (resp as? HTTPURLResponse)?.statusCode == 200,
-              let img = NSImage(data: data) else { return nil }
-        thumbs[id] = img
-        return img
-    }
-
-    // Copies the full image to ~/Pictures/Spark Images on first open, then opens it in Preview.
-    func open(_ image: RecentImage) {
-        let file = outDir.appendingPathComponent(image.id + ".png")
-        if FileManager.default.fileExists(atPath: file.path) { NSWorkspace.shared.open(file); return }
-        guard let url = URL(string: "http://\(httpHost):3737/api/images/\(image.id).png") else { return }
-        Task {
-            do {
-                let (data, resp) = try await URLSession.shared.data(from: url)
-                guard (resp as? HTTPURLResponse)?.statusCode == 200 else { message = "Image is no longer on the DGX"; return }
-                try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
-                try data.write(to: file)
-                NSWorkspace.shared.open(file)
-            } catch {
-                message = "Could not open image: \(error.localizedDescription)"
-            }
-        }
-    }
 }
 
 private func runSSH(host: String, command: String, timeout: TimeInterval) -> String? {
@@ -182,164 +100,4 @@ private func runSSH(host: String, command: String, timeout: TimeInterval) -> Str
     killer.cancel()
     guard proc.terminationStatus == 0 else { return nil }
     return String(data: data, encoding: .utf8)
-}
-
-private let isoParser: ISO8601DateFormatter = {
-    let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]; return f
-}()
-
-private func ago(_ iso: String?) -> String {
-    guard let iso, let d = isoParser.date(from: iso) else { return "" }
-    let s = Int(Date().timeIntervalSince(d))
-    if s < 60 { return "just now" }
-    if s < 3600 { return "\(s / 60) min ago" }
-    if s < 86400 { return "\(s / 3600) h ago" }
-    return "\(s / 86400) d ago"
-}
-
-// MARK: - View
-
-struct ImagesView: View {
-    @ObservedObject var images: ImageStore
-    @State private var confirmStop: String?
-
-    private var recent: [RecentImage] { images.stats?.recent ?? [] }
-    private var clients: [ImageClient] { images.stats?.clients ?? [] }
-
-    var body: some View {
-        ScrollView { content }
-            .task {
-                while !Task.isCancelled {
-                    await images.refreshModels()
-                    await images.refreshStats()
-                    try? await Task.sleep(nanoseconds: 3_000_000_000)
-                }
-            }
-    }
-
-    var content: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            SectionLabel(text: "MODELS")
-            if images.models.isEmpty {
-                Text("Can't reach the DGX monitor on :3737.")
-                    .font(.system(size: 12)).foregroundColor(Theme.textMuted)
-                    .padding(.horizontal, 4)
-            }
-            ForEach(images.imageModels) { m in
-                ManagedModelRow(model: m, live: nil, images: images, confirmStop: $confirmStop)
-            }
-            notice
-
-            if let st = images.stats {
-                SectionLabel(text: "USAGE")
-                HStack(spacing: 0) {
-                    statCell("\(st.today)", "today")
-                    statCell("\(st.week)", "7 days")
-                    statCell("\(st.total)", "all time")
-                    statCell(st.avgSec.map { String(format: "%.0f s", $0) } ?? "—", "per image")
-                }
-                .padding(.vertical, 10)
-                .background(RoundedRectangle(cornerRadius: 12).fill(Theme.surface))
-            }
-
-            if !clients.isEmpty {
-                SectionLabel(text: "CLIENTS", trailing: "last 7 days")
-                VStack(spacing: 0) {
-                    ForEach(clients) { c in
-                        HStack {
-                            Text(c.client).font(.system(size: 12)).foregroundColor(Theme.textPrimary).lineLimit(1)
-                            Spacer()
-                            Text(ago(c.lastAt)).font(.system(size: 11)).foregroundColor(Theme.textMuted)
-                            Text("\(c.week)").font(.system(size: 12, weight: .semibold).monospacedDigit())
-                                .foregroundColor(Theme.textPrimary).frame(minWidth: 28, alignment: .trailing)
-                        }
-                        .padding(.horizontal, 13).padding(.vertical, 6)
-                    }
-                }
-                .padding(.vertical, 4)
-                .background(RoundedRectangle(cornerRadius: 12).fill(Theme.surface))
-            }
-
-            SectionLabel(text: "RECENT", trailing: recent.isEmpty ? nil : "click to open")
-            if recent.isEmpty {
-                Text("No images kept yet. Clients generate through LiteLLM on :8001 with model img-qwen or img-h3, and each one shows up here.")
-                    .font(.system(size: 12)).foregroundColor(Theme.textMuted)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 13).padding(.vertical, 10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(RoundedRectangle(cornerRadius: 12).fill(Theme.surface))
-            } else {
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 3), spacing: 8) {
-                    ForEach(recent) { RecentTile(image: $0, images: images) }
-                }
-            }
-        }
-        .padding(16)
-    }
-
-    @ViewBuilder var notice: some View {
-        if let swap = images.swap {
-            VStack(alignment: .leading, spacing: 8) {
-                Text(swap.names).font(.system(size: 12)).foregroundColor(Theme.amber)
-                    .fixedSize(horizontal: false, vertical: true)
-                HStack {
-                    Button("Stop them and start") { images.turnOn(swap.modelId, stopFirst: swap.stopIds) }
-                    Button("Cancel") { images.swap = nil }
-                }
-                .controlSize(.small)
-            }
-            .padding(.horizontal, 4)
-        } else if let msg = images.message {
-            Text(msg).font(.system(size: 12)).foregroundColor(Theme.red)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.horizontal, 4)
-        }
-    }
-
-    private func statCell(_ value: String, _ label: String) -> some View {
-        VStack(spacing: 2) {
-            Text(value).font(.system(size: 15, weight: .semibold).monospacedDigit()).foregroundColor(Theme.textPrimary)
-            Text(label).font(.system(size: 10)).foregroundColor(Theme.textMuted)
-        }
-        .frame(maxWidth: .infinity)
-    }
-}
-
-private struct RecentTile: View {
-    let image: RecentImage
-    @ObservedObject var images: ImageStore
-    @State private var thumb: NSImage?
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Color.clear
-                .aspectRatio(1, contentMode: .fit)
-                .overlay {
-                    if let thumb {
-                        Image(nsImage: thumb).resizable().aspectRatio(contentMode: .fill)
-                    } else {
-                        Rectangle().fill(Theme.surface)
-                    }
-                }
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-            Text("\(ago(image.ts)) · \(image.client ?? "?")")
-                .font(.system(size: 10)).foregroundColor(Theme.textMuted).lineLimit(1)
-        }
-        .contentShape(Rectangle())
-        .onTapGesture { images.open(image) }
-        .help(tooltip)
-        .task(id: image.id) {
-            for _ in 0..<5 where thumb == nil {
-                thumb = await images.thumbnail(image.id)
-                if thumb == nil { try? await Task.sleep(nanoseconds: 2_000_000_000) }
-            }
-        }
-    }
-
-    private var tooltip: String {
-        var parts = [image.model ?? "", image.size ?? "", image.seconds.map { String(format: "%.0f s", $0) } ?? ""]
-            .filter { !$0.isEmpty }.joined(separator: " · ")
-        if let p = image.prompt, !p.isEmpty { parts += "\n\n" + p }
-        return parts
-    }
 }

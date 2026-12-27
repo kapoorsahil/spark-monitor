@@ -5,8 +5,6 @@ import AppKit
 
 struct SectionLabel: View {
     let text: String
-    var trailing: String? = nil
-
     var body: some View {
         HStack {
             Text(text)
@@ -14,11 +12,6 @@ struct SectionLabel: View {
                 .tracking(1.0)
                 .foregroundColor(Theme.textMuted.opacity(0.7))
             Spacer()
-            if let trailing {
-                Text(trailing)
-                    .font(.system(size: 11))
-                    .foregroundColor(Theme.textMuted.opacity(0.7))
-            }
         }
         .padding(.top, 4)
     }
@@ -35,24 +28,31 @@ func modelStateColor(_ s: String) -> Color {
     }
 }
 
-struct MoreButton: View {
-    let label: String
-    let expanded: Bool
-    let action: () -> Void
+// MARK: - Alert line (Dashboard, only when something is wrong)
+
+struct AlertLine: View {
+    let alerts: [SparkAlert]
+    let openControl: () -> Void
 
     var body: some View {
-        Button(action: action) {
-            HStack(spacing: 4) {
-                Text(label)
-                Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.system(size: 9, weight: .semibold))
+        if let first = alerts.first {
+            let action = alerts.contains(where: \.opensControl)
+            Button(action: { if action { openControl() } }) {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 12))
+                    Text(first.text).font(.system(size: 12, weight: .semibold)).lineLimit(1)
+                    Spacer()
+                    if alerts.count > 1 { Text("+\(alerts.count - 1)").font(.system(size: 11, weight: .semibold)) }
+                    if action { Image(systemName: "chevron.right").font(.system(size: 10, weight: .bold)) }
+                }
+                .foregroundColor(Theme.amber)
+                .padding(.horizontal, 13).frame(height: 34)
+                .contentShape(Rectangle())
+                .background(RoundedRectangle(cornerRadius: 10).fill(Theme.amber.opacity(0.12)))
             }
-            .font(.system(size: 11))
-            .foregroundColor(Theme.textMuted)
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 6)
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+            .help(alerts.map(\.text).joined(separator: "\n"))
         }
-        .buttonStyle(.plain)
     }
 }
 
@@ -125,20 +125,6 @@ struct LiveCard: View {
 
 // MARK: - Models tab
 
-struct LiveStatsRow: View {
-    let model: RunningModel
-
-    var body: some View {
-        HStack(spacing: 18) {
-            LiveStat(label: "tok/s", value: model.genTokS.map(fmtRate) ?? "–")
-            LiveStat(label: "running", value: "\(model.requestsRunning ?? 0)")
-            LiveStat(label: "waiting", value: "\(model.requestsWaiting ?? 0)", warn: (model.requestsWaiting ?? 0) > 0)
-            LiveStat(label: "KV", value: String(format: "%.0f%%", (model.kvCache ?? 0) * 100), warn: (model.kvCache ?? 0) > 0.9)
-        }
-        .padding(.leading, 15)
-    }
-}
-
 // One model the monitor can switch (qwen4, img-qwen, img-h3), with live load when it is a vLLM server.
 struct ManagedModelRow: View {
     let model: ImageModelInfo
@@ -150,11 +136,11 @@ struct ManagedModelRow: View {
 
     private var meta: String {
         switch model.state {
-        case "on": return live.map { ":\(model.port) · up \(fmtUptime($0.uptime))" } ?? ":\(model.port)"
+        case "on": return live?.genTokS.map { "\(fmtRate($0)) tok/s" } ?? "On"
         case "loading": return "Loading…"
         case "failed": return "Failed to load"
-        case "missing": return "Container missing"
-        default: return "~\(model.needGb) GB"
+        case "missing": return "Not installed"
+        default: return "Off"
         }
     }
 
@@ -184,9 +170,6 @@ struct ManagedModelRow: View {
                 .labelsHidden()
                 .disabled(images.switching || images.busy != nil)
             }
-            if model.state == "on", let live, live.requestsRunning != nil {
-                LiveStatsRow(model: live)
-            }
             if confirmStop == model.id {
                 HStack(spacing: 8) {
                     Text("Stop \(model.label)? \(model.note) go down.")
@@ -206,84 +189,100 @@ struct ManagedModelRow: View {
     }
 }
 
-// A model server the monitor doesn't manage (started by hand or by a systemd unit).
-struct OtherServerRow: View {
+// A server on the main port that the monitor can't switch, such as a container started by hand.
+struct MainServerRow: View {
     let model: RunningModel
+
+    // The container name tells it apart from the usual model: both serve as "qwen4".
+    private var title: String {
+        !model.container.isEmpty ? model.container : model.name.isEmpty ? model.engine : model.name
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 8) {
                 Circle().fill(model.healthy ? Theme.green : Theme.amber).frame(width: 7, height: 7)
-                Text(model.name.isEmpty ? model.engine : model.name)
+                Text(title)
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundColor(Theme.textPrimary)
                     .lineLimit(1)
                 Spacer()
-                Text(":\(model.port) · up \(fmtUptime(model.uptime))")
+                Text(model.healthy ? model.genTokS.map { "\(fmtRate($0)) tok/s" } ?? "On"
+                     : model.uptime < 1200 ? "Loading…" : "Not responding")
                     .font(.system(size: 11).monospacedDigit())
                     .foregroundColor(Theme.textMuted)
             }
-            if model.requestsRunning != nil { LiveStatsRow(model: model) }
         }
         .padding(.horizontal, 13)
         .padding(.vertical, 10)
         .background(RoundedRectangle(cornerRadius: 12).fill(Theme.surface))
-        .help(model.origin)
+        .help([model.repoId, model.origin].filter { !$0.isEmpty }.joined(separator: "\n"))
     }
 }
 
-struct DownloadedRow: View {
-    let hf: HFModel
-    let service: ModelEntry?
-    @ObservedObject var store: Store
+// Who holds the unified memory: each model process, everything else, and what is free.
+struct MemorySplit: View {
+    let host: HostInfo
+    private static let palette = [Theme.green, Color(red: 0.55, green: 0.75, blue: 1), Color(red: 0.80, green: 0.55, blue: 1), Theme.amber]
+
+    private var parts: [(name: String, gb: Double, color: Color)] {
+        guard let total = host.memTotalGB, let free = host.memAvailGB else { return [] }
+        let procs = host.gpuProcs ?? []
+        var out = procs.enumerated().map { (name: $1.name, gb: $1.gb, color: Self.palette[$0 % Self.palette.count]) }
+        let other = total - free - procs.reduce(0) { $0 + $1.gb }
+        if other > 0 { out.append((name: "system", gb: other, color: Color.white.opacity(0.35))) }
+        out.append((name: "free", gb: free, color: Color.white.opacity(0.10)))
+        return out
+    }
 
     var body: some View {
-        HStack(spacing: 8) {
-            Text(hf.shortName)
-                .font(.system(size: 12))
-                .foregroundColor(Theme.textPrimary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-            if let q = hf.quantTag { TagPill(label: q, color: tagColor(for: q)) }
-            Spacer()
-            if hf.sizeGB > 0 {
-                Text(String(format: "%.1f GB", hf.sizeGB))
-                    .font(.system(size: 11).monospacedDigit())
-                    .foregroundColor(Theme.textMuted)
+        let parts = parts, sum = max(parts.reduce(0) { $0 + $1.gb }, 1)
+        VStack(alignment: .leading, spacing: 9) {
+            GeometryReader { g in
+                HStack(spacing: 2) {
+                    ForEach(parts.indices, id: \.self) { i in
+                        RoundedRectangle(cornerRadius: 3).fill(parts[i].color)
+                            .frame(width: max(2, (g.size.width - 2 * CGFloat(parts.count - 1)) * CGFloat(parts[i].gb / sum)))
+                    }
+                }
             }
-            if let svc = service {
-                Toggle("", isOn: Binding(
-                    get: { store.modelStates[svc.serviceId] ?? false },
-                    set: { store.toggleModel(svc.serviceId, on: $0) }
-                ))
-                .toggleStyle(.switch).controlSize(.mini).tint(Theme.green).labelsHidden()
+            .frame(height: 10)
+            HStack(spacing: 11) {
+                ForEach(parts.indices, id: \.self) { i in
+                    HStack(spacing: 5) {
+                        Circle().fill(parts[i].color).frame(width: 7, height: 7)
+                        Text(parts[i].name).foregroundColor(Theme.textMuted)
+                        Text(String(format: "%.0f GB", parts[i].gb)).foregroundColor(Theme.textPrimary)
+                    }
+                }
             }
+            .font(.system(size: 11).monospacedDigit()).lineLimit(1).minimumScaleFactor(0.8)
         }
-        .padding(.vertical, 5)
-        .help(hf.repoId)
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Theme.surface))
     }
 }
 
-struct ModelsView: View {
+// The switches, memory and apps: everything you act on.
+struct ControlView: View {
     @ObservedObject var store: Store
     @ObservedObject var images: ImageStore
-    @State private var showAllClients = false
-    @State private var showDownloaded = false
     @State private var confirmStop: String?
 
     private var running: [RunningModel] { store.dashboardData?.fleet?.running ?? [] }
-    private var windows: [UsageWindow] { (store.dashboardData?.fleet?.windows ?? []).filter { $0.label != "30d" } }
-    private var clients: [ClientUsage] {
-        (store.dashboardData?.fleet?.clients ?? []).sorted { $0.genTokens > $1.genTokens }
-    }
     private var managed: [ImageModelInfo] { images.models }
-    private var others: [RunningModel] { running.filter { r in !managed.contains { $0.port == r.port } } }
-    private var units: [ModelEntry] { store.dashboardData?.models ?? [] }
-    private var downloaded: [HFModel] {
-        let serving = Set(running.map(\.repoId))
-        return (store.dashboardData?.hfModels ?? [])
-            .filter { !serving.contains($0.repoId) }
-            .sorted { $0.sizeGB > $1.sizeGB }
+    // Two slots. Main is the LLM port: the model the monitor switches, or whatever server has taken its place.
+    private var main: ImageModelInfo? { images.main }
+    private var mainServer: RunningModel? { store.server(on: main) }
+    // Image is the first image model, unless another one is on.
+    private var image: ImageModelInfo? {
+        let all = managed.filter { $0.kind == "Image" }
+        return all.first { $0.state != "off" && $0.state != "missing" } ?? all.first
+    }
+    private var host: HostInfo? { store.dashboardData?.host }
+    private var apps: [Service] {
+        store.services.filter { s in s.openable && !managed.contains { $0.port == s.port } }
+            .sorted { $0.port < $1.port }
     }
 
     var body: some View {
@@ -301,29 +300,35 @@ struct ModelsView: View {
             if store.dashboardData == nil && managed.isEmpty {
                 HStack { Spacer(); ProgressView().scaleEffect(0.8); Spacer() }.padding(.top, 30)
             } else {
-                SectionLabel(text: "SERVING")
-                if managed.isEmpty && running.isEmpty {
-                    Text("No model server is running")
-                        .font(.system(size: 12)).foregroundColor(Theme.textMuted)
-                        .padding(.horizontal, 14).padding(.vertical, 8)
+                if store.modelStates["litellm"] == false { routerRow }
+                SectionLabel(text: "MAIN")
+                if let main, main.state != "off" || mainServer == nil { row(main) }
+                else if let mainServer { MainServerRow(model: mainServer) }
+                if let image {
+                    SectionLabel(text: "IMAGE")
+                    row(image)
                 }
-                ForEach(managed) { m in
-                    ManagedModelRow(model: m, live: running.first { $0.port == m.port },
-                                    images: images, confirmStop: $confirmStop)
-                }
-                ForEach(others) { OtherServerRow(model: $0) }
                 swapPrompt
-
-                if !windows.isEmpty {
-                    SectionLabel(text: "THROUGHPUT")
-                    ThroughputTable(windows: windows)
+                if let host, host.memTotalGB != nil {
+                    SectionLabel(text: "MEMORY")
+                    MemorySplit(host: host)
                 }
-
-                if !clients.isEmpty { clientsSection }
-                if !downloaded.isEmpty { downloadedSection }
+                if !apps.isEmpty {
+                    SectionLabel(text: "APPS")
+                    VStack(spacing: 0) {
+                        ForEach(apps) { ServiceRow(svc: $0, store: store) }
+                    }
+                    .padding(.vertical, 4)
+                    .background(RoundedRectangle(cornerRadius: 12).fill(Theme.surface))
+                }
             }
         }
         .padding(16)
+    }
+
+    private func row(_ m: ImageModelInfo) -> some View {
+        ManagedModelRow(model: m, live: m.state == "off" ? nil : running.first { $0.port == m.port },
+                        images: images, confirmStop: $confirmStop)
     }
 
     @ViewBuilder var swapPrompt: some View {
@@ -345,153 +350,15 @@ struct ModelsView: View {
         }
     }
 
-    var clientsSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            SectionLabel(text: "CLIENTS", trailing: "last 7 days")
-            VStack(spacing: 0) {
-                ForEach(showAllClients ? clients : Array(clients.prefix(3))) { ClientRow(client: $0) }
-                if clients.count > 3 {
-                    MoreButton(label: showAllClients ? "Show fewer" : "Show all \(clients.count)",
-                               expanded: showAllClients) { showAllClients.toggle() }
-                }
-            }
-            .padding(.vertical, 4)
-            .background(RoundedRectangle(cornerRadius: 12).fill(Theme.surface))
-        }
-    }
-
-    var downloadedSection: some View {
-        let total = downloaded.reduce(0) { $0 + $1.sizeGB }
-        return VStack(alignment: .leading, spacing: 8) {
-            SectionLabel(text: "DOWNLOADED")
-            VStack(spacing: 0) {
-                Button(action: { showDownloaded.toggle() }) {
-                    HStack {
-                        Text("\(downloaded.count) models · " + (total >= 1000 ? String(format: "%.1f TB", total / 1024)
-                                                                              : String(format: "%.0f GB", total)))
-                            .font(.system(size: 12))
-                            .foregroundColor(Theme.textPrimary)
-                        Spacer()
-                        Text(showDownloaded ? "Hide" : "Show").font(.system(size: 11)).foregroundColor(Theme.textMuted)
-                        Image(systemName: showDownloaded ? "chevron.up" : "chevron.down")
-                            .font(.system(size: 9, weight: .semibold)).foregroundColor(Theme.textMuted)
-                    }
-                    .padding(.vertical, 9)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                if showDownloaded {
-                    ForEach(downloaded) { hf in
-                        Rectangle().fill(Theme.divider).frame(height: 0.5)
-                        DownloadedRow(hf: hf, service: units.first { $0.hfModel == hf.repoId }, store: store)
-                    }
-                }
-            }
-            .padding(.horizontal, 13)
-            .background(RoundedRectangle(cornerRadius: 12).fill(Theme.surface))
-        }
-    }
-}
-
-// MARK: - Services tab
-
-struct ServicesView: View {
-    @ObservedObject var store: Store
-    @State private var expanded: Set<String> = []
-
-    // Router, token tracker proxy and the monitor page: what everything else depends on.
-    private static let corePorts: Set<Int> = [8000, 8001, 3737]
-    // Groups that start folded: infrastructure you rarely open from here.
-    private static let foldedGroups: Set<String> = ["data", "service"]
-    private static let preview = 3
-
-    private var core: [Service] {
-        store.services.filter { Self.corePorts.contains($0.port) && $0.port != 8000 }.sorted { $0.port < $1.port }
-    }
-
-    private func items(_ group: String) -> [Service] {
-        store.services.filter { $0.group == group && !Self.corePorts.contains($0.port) }.sorted { $0.port < $1.port }
-    }
-
-    var body: some View { ScrollView { content } }
-
-    var content: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if store.services.isEmpty && store.dashboardData == nil {
-                HStack { Spacer(); ProgressView().scaleEffect(0.8); Spacer() }.padding(.top, 30)
-            } else {
-                SectionLabel(text: "CORE")
-                VStack(spacing: 0) {
-                    routerRow
-                    ForEach(core) { ServiceRow(svc: $0, store: store) }
-                }
-                .padding(.vertical, 4)
-                .background(RoundedRectangle(cornerRadius: 12).fill(Theme.surface))
-
-                ForEach(groupOrder, id: \.key) { g in
-                    let list = items(g.key)
-                    if !list.isEmpty { groupSection(key: g.key, label: g.label, list: list) }
-                }
-            }
-        }
-        .padding(16)
-    }
-
-    @ViewBuilder
-    func groupSection(key: String, label: String, list: [Service]) -> some View {
-        let open = expanded.contains(key)
-        let folded = Self.foldedGroups.contains(key) && !open
-        SectionLabel(text: label.uppercased(), trailing: "\(list.count)")
-        VStack(spacing: 0) {
-            if folded {
-                Button(action: { expanded.insert(key) }) {
-                    HStack {
-                        Text(list.map(\.service).joined(separator: ", "))
-                            .font(.system(size: 12))
-                            .foregroundColor(Theme.textMuted)
-                            .lineLimit(1)
-                        Spacer()
-                        Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
-                            .foregroundColor(Theme.textMuted)
-                    }
-                    .padding(.horizontal, 12).padding(.vertical, 6)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            } else {
-                ForEach(open ? list : Array(list.prefix(Self.preview))) { ServiceRow(svc: $0, store: store) }
-                if list.count > Self.preview || (open && Self.foldedGroups.contains(key)) {
-                    MoreButton(label: open ? "Show fewer" : "\(list.count - Self.preview) more", expanded: open) {
-                        if open { expanded.remove(key) } else { expanded.insert(key) }
-                    }
-                }
-            }
-        }
-        .padding(.vertical, 4)
-        .background(RoundedRectangle(cornerRadius: 12).fill(Theme.surface))
-    }
-
-    var routerRow: some View {
-        let isActive = store.modelStates["litellm"] ?? false
-        return HStack(spacing: 10) {
-            Image(systemName: "arrow.triangle.branch")
-                .font(.system(size: 12, weight: .medium))
-                .foregroundColor(Color(red: 0.55, green: 0.75, blue: 1.0).opacity(isActive ? 0.9 : 0.4))
-                .frame(width: 18)
-            Text("LiteLLM router")
-                .font(.system(size: 12, weight: .medium))
-                .foregroundColor(isActive ? Theme.textPrimary : Theme.textMuted)
+    // Shown only when it is off, since the models need it.
+    private var routerRow: some View {
+        HStack(spacing: 8) {
+            Circle().fill(Theme.red).frame(width: 7, height: 7)
+            Text("Model router is off").font(.system(size: 13, weight: .semibold)).foregroundColor(Theme.textPrimary)
             Spacer()
-            Text(verbatim: ":8000")
-                .font(.system(size: 11).monospacedDigit())
-                .foregroundColor(Theme.textMuted)
-            Toggle("", isOn: Binding(
-                get: { isActive },
-                set: { store.toggleModel("litellm", on: $0) }
-            ))
-            .toggleStyle(.switch).controlSize(.mini).tint(Theme.green).labelsHidden()
+            Button("Turn on") { store.toggleModel("litellm", on: true) }.controlSize(.small)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
+        .padding(.horizontal, 13).padding(.vertical, 10)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Theme.surface))
     }
 }

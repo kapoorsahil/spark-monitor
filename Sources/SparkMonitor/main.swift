@@ -344,71 +344,9 @@ let statsScript = #"""
 gpu=$(curl -s -m 2 http://127.0.0.1:3737/api/gpu 2>/dev/null); [ -z "$gpu" ] && gpu='{}'
 stats=$(curl -s -m 2 http://127.0.0.1:3737/api/stats 2>/dev/null); [ -z "$stats" ] && stats='{}'
 daily=$(curl -s -m 2 http://127.0.0.1:3737/api/daily 2>/dev/null); [ -z "$daily" ] && daily='{"rows":[]}'
-je() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
-models_json='['
-first=1
-while IFS= read -r svc; do
-  [ -z "$svc" ] && continue
-  id="${svc%.service}"
-  active=$(systemctl --user is-active "$svc" 2>/dev/null); [ -z "$active" ] && active=inactive
-  script=$(systemctl --user cat "$svc" 2>/dev/null | grep 'ExecStart=' | sed 's/.*ExecStart=//')
-  # A unit whose start script is gone can't be started: leave it out.
-  { [ -n "$script" ] && [ -f "$script" ]; } || continue
-  hf_model=''; served=''; port=0; kind=inference; desc=''
-  if [ -n "$script" ] && [ -f "$script" ]; then
-    hf_model=$(grep -oE '^exec vllm serve [^ ]+' "$script" | awk '{print $4}')
-    [ -z "$hf_model" ] && hf_model=$(grep -oE -- '--model-path [^ ]+' "$script" | awk '{print $2; exit}')
-    served=$(grep -oE -- '--served-model-name [^ ]+' "$script" | awk '{print $2; exit}')
-    port=$(grep -oE -- '--port [0-9]+' "$script" | awk '{print $2; exit}')
-    grep -qiE 'embed|Embedding' "$script" && kind=embed
-    grep -qiE 'rerank|bge-reranker' "$script" && kind=rerank
-  fi
-  desc=$(systemctl --user cat "$svc" 2>/dev/null | grep '^Description=' | sed 's/^Description=//')
-  [ -z "$port" ] && port=0
-  [ -z "$served" ] && served="$id"
-  [ $first -eq 1 ] && first=0 || models_json="${models_json},"
-  models_json="${models_json}{\"serviceId\":\"$(je "$id")\",\"hfModel\":\"$(je "$hf_model")\",\"servedName\":\"$(je "$served")\",\"description\":\"$(je "$desc")\",\"port\":$port,\"active\":$([ "$active" = "active" ] && echo true || echo false),\"kind\":\"$(je "$kind")\"}"
-done < <(systemctl --user list-unit-files 'vllm-*.service' --no-legend --no-pager 2>/dev/null | awk '{print $1}')
-models_json="${models_json}]"
 litellm_s=$(systemctl --user is-active litellm.service 2>/dev/null); [ -z "$litellm_s" ] && litellm_s=inactive
-hf_models=$(python3 -c '
-import json,os,glob
-hf=os.path.expanduser("~/.cache/huggingface/hub")
-out=[]
-if os.path.isdir(hf):
-  for d in sorted(glob.glob(os.path.join(hf,"models--*"))):
-    rid=os.path.basename(d).replace("models--","").replace("--","/")
-    sdir=os.path.join(d,"snapshots")
-    if not os.path.isdir(sdir): continue
-    es=[e for e in os.listdir(sdir) if os.path.isdir(os.path.join(sdir,e))]
-    if not es: continue
-    es.sort(key=lambda s:os.path.getmtime(os.path.join(sdir,s)),reverse=True)
-    sd=os.path.join(sdir,es[0])
-    arch="";dt="";qm="";tb=0
-    cp=os.path.join(sd,"config.json")
-    if os.path.isfile(cp):
-      try:
-        c=json.load(open(cp))
-        arch=(c.get("architectures") or [""])[0]
-        dt=c.get("torch_dtype","")
-        qc=c.get("quantization_config",{})
-        qm=qc.get("quant_method","")
-      except: pass
-    ip=os.path.join(sd,"model.safetensors.index.json")
-    if os.path.isfile(ip):
-      try: tb=int(json.load(open(ip)).get("metadata",{}).get("total_size",0))
-      except: pass
-    elif os.path.isfile(os.path.join(sd,"model.safetensors")):
-      tb=os.path.getsize(os.path.join(sd,"model.safetensors"))
-    out.append({"repoId":rid,"arch":arch,"dtype":dt,"quantMethod":qm,"totalBytes":tb})
-print(json.dumps(out))
-' 2>/dev/null)
-[ -z "$hf_models" ] && hf_models='[]'
-# Fleet view: model servers running right now (however they were started) with
-# live vLLM load, usage and speed over 1h/24h/7d/30d, and recent clients.
-# Speed history: one sample of each vLLM's counters a minute, kept 31 days in
-# ~/.cache/spark-monitor on the host (vLLM counters only cover its uptime).
-# Token totals per window come from the DGX token tracker (:3737).
+# Model servers running right now, however they were started. One sample of each vLLM's token
+# counter a minute is kept in ~/.cache/spark-monitor to work out its speed.
 fleet=$(python3 -c '
 import json,os,re,subprocess,time,urllib.request
 from datetime import datetime,timedelta
@@ -446,20 +384,7 @@ def metric(text,name):
     tot=(tot or 0)+float(m.group(1))
   return tot
 KEYS=("gen","prompt","itl_s","itl_n","ttft_s","ttft_n")
-def deltas(samples,since):
-  # Sum counter increases between consecutive samples after since; a drop
-  # means the server restarted, so the new value is the increase.
-  d=dict.fromkeys(KEYS,0.0); first=None; prev=None
-  for s in samples:
-    if s["t"]<since: prev=s; continue
-    if prev is not None:
-      if first is None: first=prev["t"]
-      for k in KEYS:
-        a,b=prev.get(k,0),s.get(k,0); d[k]+=b-a if b>=a else b
-    prev=s
-  d["covered"]=(samples[-1]["t"]-first) if (first is not None and samples) else 0
-  return d
-running=[]; speed={}
+running=[]
 for line in ps:
   f=line.split()
   if len(f)<4: continue
@@ -534,53 +459,39 @@ for line in ps:
       if older:
         o=older[-1]; dg=sample["gen"]-o["gen"]
         entry["genTokS"]=(dg if dg>=0 else sample["gen"])/(now-o["t"])
-      speed[port]=samples+([sample] if samples[-1] is not sample else [])
   running.append(entry)
 running.sort(key=lambda x:x["port"])
-# Usage windows. Tokens/requests: tracker hourly (last 24 h) and daily rows.
-_,hourly=get("http://127.0.0.1:3737/api/hourly")
-today=datetime.now().date()
-start=(today-timedelta(days=29)).isoformat()
-_,daily=get(f"http://127.0.0.1:3737/api/daily?start={start}&end={today.isoformat()}")
-try: hrows=json.loads(hourly).get("rows",[])
-except Exception: hrows=[]
-try: drows=json.loads(daily).get("rows",[])
-except Exception: drows=[]
-def tot(rows): return {k:sum(r.get(k,0) or 0 for r in rows) for k in ("prompt","generation","requests")}
-frac=datetime.now().minute/60
-h1=tot(hrows[-1:]); prev=tot(hrows[-2:-1])
-last_hour={k:h1[k]+prev[k]*(1-frac) for k in h1}
-windows=[]
-spans=[("1h",3600,last_hour),("24h",86400,tot(hrows[-24:])),("7d",7*86400,tot(drows[-7:])),("30d",30*86400,tot(drows[-30:]))]
-for label,secs,t in spans:
-  w={"label":label,"seconds":secs,"genTokens":int(t["generation"]),"promptTokens":int(t["prompt"]),
-     "requests":int(t["requests"]),"avgGenTokS":t["generation"]/secs}
-  # Speed from vLLM samples, summed over every vLLM server.
-  agg=dict.fromkeys(KEYS,0.0); cov=0
-  for samples in speed.values():
-    d=deltas(samples,now-secs); cov=max(cov,d["covered"])
-    for k in KEYS: agg[k]+=d[k]
-  if agg["itl_n"]>0 and agg["itl_s"]>0: w["decodeTokS"]=agg["itl_n"]/agg["itl_s"]
-  if agg["ttft_n"]>0: w["ttftSec"]=agg["ttft_s"]/agg["ttft_n"]
-  w["speedCoverage"]=min(cov,secs)
-  windows.append(w)
-# Clients seen in the last 7 days, most recent first (totals are all-time).
-_,cl=get("http://127.0.0.1:3737/api/clients")
-clients=[]
-try:
-  for r in json.loads(cl).get("rows",[]):
-    seen=datetime.fromisoformat(r.get("lastSeen","").replace("Z","+00:00")).timestamp()
-    if now-seen>7*86400: continue
-    clients.append({"name":r.get("name",""),"userAgent":r.get("userAgent",""),
-      "requests":r.get("requests",0),"genTokens":r.get("generationTokens",0),
-      "promptTokens":r.get("promptTokens",0),"lastSeenAgo":int(now-seen)})
-except Exception: pass
-clients.sort(key=lambda c:c["lastSeenAgo"])
-print(json.dumps({"running":running,"windows":windows,"clients":clients[:6]}))
+print(json.dumps({"running":running}))
 ' 2>/dev/null)
-[ -z "$fleet" ] && fleet='{"running":[],"windows":[],"clients":[]}'
-printf '{"gpu":%s,"stats":%s,"daily":%s,"models":%s,"litellm":"%s","hfModels":%s,"fleet":%s}' \
-  "$gpu" "$stats" "$daily" "$models_json" "$litellm_s" "$hf_models" "$fleet"
+[ -z "$fleet" ] && fleet='{"running":[]}'
+# Unified memory: totals, and how much each model process holds.
+host=$(python3 -c '
+import json,os,re,subprocess
+def sh(*a):
+  try: return subprocess.run(a,capture_output=True,text=True,timeout=5,stdin=subprocess.DEVNULL).stdout
+  except Exception: return ""
+def rd(p):
+  try: return open(p).read()
+  except Exception: return ""
+mem={k:int(v)/1048576 for k,v in re.findall(r"^(\w+):\s+(\d+) kB",rd("/proc/meminfo"),re.M)}
+v=os.statvfs("/"); disk=100*v.f_bavail/max(v.f_blocks,1)
+names={}
+for l in sh("docker","ps","--no-trunc","--format","{{.ID}}\t{{.Names}}").splitlines():
+  p=l.split("\t")
+  if len(p)==2: names[p[0]]=p[1]
+procs={}
+for l in sh("nvidia-smi","--query-compute-apps=pid,process_name,used_memory","--format=csv,noheader,nounits").splitlines():
+  p=[x.strip() for x in l.split(",")]
+  if len(p)!=3 or not p[2].isdigit(): continue
+  d=re.search(r"docker[-/]([0-9a-f]{64})",rd("/proc/"+p[0]+"/cgroup"))
+  n=names.get(d.group(1)) if d else None
+  n=n or os.path.basename(p[1]); procs[n]=procs.get(n,0)+int(p[2])/1024
+print(json.dumps({"memTotalGB":mem.get("MemTotal"),"memAvailGB":mem.get("MemAvailable"),"diskFreePct":disk,
+  "gpuProcs":[{"name":k,"gb":v} for k,v in sorted(procs.items(),key=lambda x:-x[1])]}))
+' 2>/dev/null)
+[ -z "$host" ] && host='null'
+printf '{"host":%s,"gpu":%s,"stats":%s,"daily":%s,"litellm":"%s","fleet":%s}' \
+  "$host" "$gpu" "$stats" "$daily" "$litellm_s" "$fleet"
 """#
 
 // MARK: - Theme
@@ -652,6 +563,7 @@ func iconName(for svc: Service) -> String {
 // MARK: - Dashboard Data
 
 struct MetricStat: Codable {
+    let currentAt: String?
     let label: String?
     let unit: String?
     let current: Double?
@@ -697,47 +609,27 @@ struct DailyData: Codable {
     let rows: [DailyRow]?
 }
 
+// Unified memory on the host, and how much each GPU process holds (container name when it runs in one).
+struct HostInfo: Codable {
+    let memTotalGB: Double?
+    let memAvailGB: Double?
+    let diskFreePct: Double?
+    let gpuProcs: [GPUProc]?
+}
+
+struct GPUProc: Codable { let name: String; let gb: Double }
+
 struct DashStats: Codable {
+    let host: HostInfo?
     let gpu: GPUInfo?
     let stats: TokenStats?
     let daily: DailyData?
-    let models: [ModelEntry]?
     let litellm: String?
-    let hfModels: [HFModel]?
     let fleet: Fleet?
 }
 
 struct Fleet: Codable {
     let running: [RunningModel]
-    let windows: [UsageWindow]
-    let clients: [ClientUsage]
-}
-
-// Usage over one window (1h, 24h, 7d, 30d). Tokens and requests come from the
-// token tracker; decode speed and TTFT from vLLM samples kept on the host, so
-// they only exist for the part of the window that history covers.
-struct UsageWindow: Codable, Identifiable {
-    let label: String
-    let seconds: Int
-    let genTokens: Int
-    let promptTokens: Int
-    let requests: Int
-    let avgGenTokS: Double        // generated tokens / window length (wall clock)
-    let decodeTokS: Double?       // per-request generation speed
-    let ttftSec: Double?
-    let speedCoverage: Double     // seconds of the window with speed samples
-    var id: String { label }
-    var speedPartial: Bool { decodeTokS != nil && speedCoverage < Double(seconds) * 0.9 }
-}
-
-struct ClientUsage: Codable, Identifiable {
-    let name: String
-    let userAgent: String
-    let requests: Int
-    let genTokens: Int
-    let promptTokens: Int
-    let lastSeenAgo: Int
-    var id: String { name }
 }
 
 // A model server that is up right now, however it was started.
@@ -765,149 +657,6 @@ struct RunningModel: Codable, Identifiable {
         if !unit.isEmpty { return unit }
         return "process"
     }
-}
-
-func fmtUptime(_ s: Int) -> String {
-    let d = s / 86_400, h = (s % 86_400) / 3_600, m = (s % 3_600) / 60
-    if d > 0 { return "\(d)d \(h)h" }
-    if h > 0 { return "\(h)h \(m)m" }
-    return "\(m)m"
-}
-
-struct HFModel: Codable, Identifiable {
-    let repoId: String
-    let arch: String
-    let dtype: String
-    let quantMethod: String
-    let totalBytes: Int
-    var id: String { repoId }
-
-    var sizeGB: Double { Double(totalBytes) / 1_073_741_824 }
-    var estimatedVRAM: Double { sizeGB * 1.2 }
-
-    var shortName: String {
-        var name = repoId.split(separator: "/").last.map(String.init) ?? repoId
-        for suffix in ["-NVFP4", "-FP8-dynamic", "-FP8", "-dynamic", "-A4B", "-A3B", "-A10B", "_R"] {
-            name = name.replacingOccurrences(of: suffix, with: "")
-        }
-        return name
-    }
-
-    var quantTag: String? {
-        let r = repoId.lowercased()
-        if r.contains("nvfp4")  { return "NVFP4" }
-        if r.contains("-fp8")   { return "FP8" }
-        if r.contains("-gptq")  { return "GPTQ" }
-        if r.contains("-awq")   { return "AWQ" }
-        if r.contains("-gguf")  { return "GGUF" }
-        if !quantMethod.isEmpty {
-            switch quantMethod.lowercased() {
-            case "fp8":  return "FP8"
-            case "gptq": return "GPTQ"
-            case "awq":  return "AWQ"
-            case "bnb":  return "INT4"
-            case "compressed-tensors", "modelopt": return nil
-            default: return nil
-            }
-        }
-        switch dtype {
-        case "float16":  return "FP16"
-        case "bfloat16": return "BF16"
-        case "float32":  return "FP32"
-        default: return nil
-        }
-    }
-
-    var isMoE: Bool {
-        arch.lowercased().contains("moe") || repoId.lowercased().contains("moe")
-    }
-
-    var typeTag: String {
-        let a = arch.lowercased()
-        let r = repoId.lowercased()
-        if a.contains("embedding") || r.contains("embed") || a.contains("bertmodel") || r.contains("miniLM".lowercased()) { return "Embed" }
-        if a.contains("ranking") || a.contains("rerank") || r.contains("rerank") || r.contains("cross-encoder") { return "Rerank" }
-        if a.contains("conditionalgeneration") && !isMoE && (r.contains("gemma") || r.contains("llava") || r.contains("paligemma")) { return "VLM" }
-        if a.contains("vision") || a.contains("vlm") || r.contains("vl-") || r.contains("-vl") { return "VLM" }
-        return "LLM"
-    }
-
-    var domainTag: String? {
-        let r = repoId.lowercased()
-        if r.contains("coder") || r.contains("-code-") || r.contains("code-") { return "Code" }
-        if r.contains("math") { return "Math" }
-        return nil
-    }
-
-    var extraTags: [String] {
-        var tags: [String] = []
-        if isMoE { tags.append("MoE") }
-        if repoId.lowercased().contains("instruct") { tags.append("Instruct") }
-        return tags
-    }
-
-    var paramTag: String? {
-        let r = repoId
-        let patterns: [(String, String)] = [
-            ("0.5B", "0.5B"), ("0.6B", "0.6B"), ("1.5B", "1.5B"), ("1B", "1B"), ("2B", "2B"), ("3B", "3B"),
-            ("7B", "7B"), ("8B", "8B"), ("14B", "14B"), ("26B", "26B"), ("27B", "27B"),
-            ("32B", "32B"), ("35B", "35B"), ("70B", "70B"), ("72B", "72B"),
-            ("80B", "80B"), ("122B", "122B"), ("405B", "405B"),
-        ]
-        for (pat, label) in patterns.reversed() {
-            if r.contains("-\(pat)") || r.contains("_\(pat)") { return label }
-        }
-        if totalBytes > 0 {
-            let gb = sizeGB
-            if gb < 0.5  { return nil }
-            if gb < 2    { return "~1B" }
-            if gb < 5    { return "~3B" }
-            if gb < 10   { return "~7B" }
-            if gb < 20   { return "~14B" }
-            if gb < 45   { return "~32B" }
-            if gb < 85   { return "~72B" }
-            return ">100B"
-        }
-        return nil
-    }
-}
-
-struct ModelEntry: Codable, Identifiable {
-    let serviceId: String
-    let hfModel: String
-    let servedName: String
-    let description: String
-    let port: Int
-    let active: Bool
-    let kind: String
-    var id: String { serviceId }
-
-    // Strip quantization suffixes for a clean display name.
-    var shortName: String {
-        var base = hfModel.split(separator: "/").last.map(String.init) ?? servedName
-        for suffix in ["-NVFP4", "-FP8-dynamic", "-FP8", "-dynamic", "-A4B", "-A3B"] {
-            base = base.replacingOccurrences(of: suffix, with: "")
-        }
-        return base.isEmpty ? servedName : base
-    }
-
-    var symbol: String {
-        switch kind {
-        case "embed":  return "link"
-        case "rerank": return "arrow.up.arrow.down"
-        default:       return "cpu"
-        }
-    }
-
-    var kindLabel: String {
-        switch kind {
-        case "embed":  return "Embedding"
-        case "rerank": return "Reranker"
-        default:       return "Inference"
-        }
-    }
-
-    var subtitle: String { "\(kindLabel) · port \(port)" }
 }
 
 // Live state of the main vLLM server, from the token tracker's /api/now (sampled every 2 s on the DGX).
@@ -948,6 +697,11 @@ final class Store: ObservableObject {
     @Published var lastUpdate: Date?
     @Published var offlineSince: Date?
     @Published var now: NowInfo?
+    @Published var trends: [String: Trends] = [:]   // by window, "24h" or "7d"
+    @Published var trendWindow = "24h"
+    @Published var trendsFailed = false
+    // Scans in a row with long waits; one slow prompt is not worth an alert.
+    private var slowScans = 0
     // Set by the app delegate; the live card polls only while the panel is open.
     var panelVisible = false
 
@@ -1023,7 +777,7 @@ final class Store: ObservableObject {
                 self.fetchingStats = false
                 if let result {
                     self.dashboardData = result
-                    for m in result.models ?? [] { self.modelStates[m.serviceId] = m.active }
+                    self.slowScans = (self.recentWait ?? 0) >= 10 ? self.slowScans + 1 : 0
                     if let ls = result.litellm { self.modelStates["litellm"] = (ls == "active") }
                 }
             }
@@ -1059,6 +813,55 @@ final class Store: ObservableObject {
                 else if self.now != nil { self.now = NowInfo(configured: true, up: false, model: self.now?.model) }
             }
         }.resume()
+    }
+
+    func refreshTrends() {
+        let window = trendWindow
+        guard let url = URL(string: "http://\(httpHost):3737/api/trends?window=\(window)") else { return }
+        var req = URLRequest(url: url); req.timeoutInterval = 5
+        URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
+            let t = data.flatMap { try? JSONDecoder().decode(Trends.self, from: $0) }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if let t { self.trends[window] = t }
+                self.trendsFailed = t == nil
+            }
+        }.resume()
+    }
+
+    // MARK: Alerts
+
+    func server(on main: ImageModelInfo?) -> RunningModel? {
+        dashboardData?.fleet?.running.first { $0.port == main?.port ?? 8889 }
+    }
+
+    // The last minute's average wait. The monitor keeps the last value while idle, so old ones don't count.
+    private var recentWait: Double? {
+        guard let m = dashboardData?.gpu?.metrics?["ttft"], let at = m.currentAt else { return nil }
+        let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        guard let d = f.date(from: at), Date().timeIntervalSince(d) < 120 else { return nil }
+        return m.current
+    }
+
+    func alerts(main: ImageModelInfo?, switching: Bool) -> [SparkAlert] {
+        // The header already says when the DGX is offline, and everything here would be out of date.
+        guard reachable, let data = dashboardData else { return [] }
+        var i = AlertInput()
+        let server = server(on: main)
+        if let main, !switching {
+            i.mainState = main.state
+            i.mainLabel = main.label
+            if let server, main.state != "on", main.state != "loading", server.container != main.id {
+                i.standIn = server.container.isEmpty ? server.name : server.container
+            }
+            i.serverStuck = server.map { !$0.healthy && $0.uptime >= 1200 } ?? false
+        }
+        i.routerOff = modelStates["litellm"] == false
+        i.gpuTemp = data.gpu?.temp
+        i.memFreeGB = data.host?.memAvailGB
+        i.diskFreePct = data.host?.diskFreePct
+        i.slowWait = slowScans >= 4 ? recentWait : nil
+        return sparkAlerts(i)
     }
 
     // MARK: Model toggle
@@ -1126,9 +929,8 @@ struct TopTabBar: View {
     @Binding var active: Int
     private let tabs: [(icon: String, label: String)] = [
         ("gauge.with.dots.needle.50percent", "Dashboard"),
-        ("cpu",                              "Models"),
-        ("square.stack.3d.up",               "Services"),
-        ("photo",                            "Images"),
+        ("chart.bar.xaxis",                  "Metrics"),
+        ("switch.2",                         "Control"),
     ]
 
     var body: some View {
@@ -1220,6 +1022,8 @@ struct StatCard: View {
 
 struct DashboardView: View {
     @ObservedObject var store: Store
+    var alerts: [SparkAlert] = []
+    var openControl: () -> Void = {}
 
     private var gpu: GPUInfo? { store.dashboardData?.gpu }
     private var tokens: TokenStats? { store.dashboardData?.stats }
@@ -1261,6 +1065,7 @@ struct DashboardView: View {
 
     var content: some View {
             VStack(alignment: .leading, spacing: 14) {
+                AlertLine(alerts: alerts, openControl: openControl)
                 if let now = store.now, now.configured ?? false {
                     sectionLabel("LIVE")
                     LiveCard(now: now)
@@ -1315,159 +1120,6 @@ struct DashboardView: View {
     }
 }
 
-// MARK: - Tag pill
-
-struct TagPill: View {
-    let label: String
-    let color: Color
-
-    var body: some View {
-        Text(label)
-            .font(.system(size: 10, weight: .semibold))
-            .foregroundColor(color)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 2.5)
-            .background(Capsule().fill(color.opacity(0.12)))
-    }
-}
-
-func tagColor(for tag: String) -> Color {
-    switch tag {
-    case "FP8", "FP16", "BF16", "FP32", "GPTQ", "AWQ", "INT4", "NVFP4", "GGUF":
-        return Color(red: 0.45, green: 0.65, blue: 1.0)
-    case "Embed":    return Color(red: 0.55, green: 0.85, blue: 0.70)
-    case "Rerank":   return Color(red: 0.80, green: 0.55, blue: 1.0)
-    case "VLM":      return Color(red: 1.0, green: 0.65, blue: 0.45)
-    case "LLM":      return Theme.green
-    case "Code":     return Color(red: 1.0, green: 0.72, blue: 0.30)
-    case "Math":     return Color(red: 0.90, green: 0.50, blue: 0.50)
-    case "MoE":      return Color(red: 0.70, green: 0.80, blue: 0.45)
-    case "Instruct": return Color(red: 0.65, green: 0.70, blue: 0.90)
-    default:         return Theme.textMuted
-    }
-}
-
-// MARK: - Memory warning
-
-enum MemoryRisk {
-    case ok
-    case tight
-    case over
-
-    var color: Color {
-        switch self {
-        case .ok:    return Theme.green
-        case .tight: return Theme.amber
-        case .over:  return Theme.red
-        }
-    }
-}
-
-func memoryRisk(estimatedGB: Double, freeGB: Double) -> MemoryRisk {
-    if estimatedGB <= 0 { return .ok }
-    if estimatedGB > freeGB { return .over }
-    if estimatedGB > freeGB * 0.85 { return .tight }
-    return .ok
-}
-
-// MARK: - Models
-
-struct LiveStat: View {
-    let label: String
-    let value: String
-    var warn = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 1) {
-            Text(value)
-                .font(.system(size: 13, weight: .semibold).monospacedDigit())
-                .foregroundColor(warn ? Theme.amber : Theme.textPrimary)
-            Text(label)
-                .font(.system(size: 10))
-                .foregroundColor(Theme.textMuted)
-        }
-    }
-}
-
-// Usage per window: average throughput over the whole window, per-request
-// decode speed and time to first token where history covers it, and volume.
-struct ThroughputTable: View {
-    let windows: [UsageWindow]
-
-    var body: some View {
-        VStack(spacing: 0) {
-            row(["", "tok/s", "generated", "requests"], header: true)
-            ForEach(windows) { w in
-                Rectangle().fill(Theme.divider).frame(height: 0.5)
-                row([
-                    w.label,
-                    fmtRate(w.avgGenTokS),
-                    fmtTokens(w.genTokens),
-                    fmtTokens(w.requests),
-                ], header: false)
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(RoundedRectangle(cornerRadius: 12).fill(Theme.surface))
-    }
-
-    private func row(_ cells: [String], header: Bool) -> some View {
-        HStack(spacing: 0) {
-            ForEach(Array(cells.enumerated()), id: \.offset) { i, c in
-                Text(c)
-                    .font(header ? .system(size: 10, weight: .medium)
-                                 : .system(size: 12, weight: i == 0 ? .semibold : .regular).monospacedDigit())
-                    .foregroundColor(header || i == 0 ? Theme.textMuted : Theme.textPrimary)
-                    .frame(width: i == 0 ? 34 : nil, alignment: .leading)
-                    .frame(maxWidth: i == 0 ? nil : .infinity, alignment: .trailing)
-            }
-        }
-        .padding(.vertical, 6)
-    }
-}
-
-struct ClientRow: View {
-    let client: ClientUsage
-
-    private var lastSeen: String {
-        let s = client.lastSeenAgo
-        if s < 120 { return "active now" }
-        if s < 3_600 { return "\(s / 60)m ago" }
-        if s < 86_400 { return "\(s / 3_600)h ago" }
-        return "\(s / 86_400)d ago"
-    }
-
-    var body: some View {
-        HStack(spacing: 10) {
-            Circle()
-                .fill(client.lastSeenAgo < 120 ? Theme.green : Theme.textMuted.opacity(0.4))
-                .frame(width: 7, height: 7)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(client.name)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundColor(Theme.textPrimary)
-                    .lineLimit(1)
-                Text("\(client.userAgent) · \(lastSeen)")
-                    .font(.system(size: 10))
-                    .foregroundColor(Theme.textMuted)
-                    .lineLimit(1)
-            }
-            Spacer()
-            VStack(alignment: .trailing, spacing: 1) {
-                Text("\(fmtTokens(client.genTokens)) gen")
-                    .font(.system(size: 12).monospacedDigit())
-                    .foregroundColor(Theme.textPrimary)
-                Text("\(fmtTokens(client.requests)) req")
-                    .font(.system(size: 10).monospacedDigit())
-                    .foregroundColor(Theme.textMuted)
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-    }
-}
-
 struct ServiceRow: View {
     let svc: Service
     let store: Store
@@ -1485,9 +1137,6 @@ struct ServiceRow: View {
                     .foregroundColor(Theme.textPrimary)
                     .lineLimit(1)
                 Spacer()
-                Text(verbatim: ":\(svc.port)")
-                    .font(.system(size: 11).monospacedDigit())
-                    .foregroundColor(Theme.textMuted)
                 Image(systemName: "arrow.up.right")
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundColor(Theme.textMuted.opacity(svc.openable ? (hovered ? 1 : 0.6) : 0))
@@ -1528,6 +1177,13 @@ struct PanelView: View {
         _activeTab = State(initialValue: initialTab)
     }
 
+    private var alerts: [SparkAlert] {
+        if let test = ProcessInfo.processInfo.environment["SPARK_SNAPSHOT_ALERT"] {
+            return [SparkAlert(text: test, opensControl: true)]
+        }
+        return store.alerts(main: images.main, switching: images.switching || images.busy != nil)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             header
@@ -1536,13 +1192,12 @@ struct PanelView: View {
 
             Group {
                 switch activeTab {
-                case 0: DashboardView(store: store)
-                case 1: ModelsView(store: store, images: images)
-                case 2: ServicesView(store: store)
-                default: ImagesView(images: images)
+                case 0: DashboardView(store: store, alerts: alerts, openControl: { activeTab = 2 })
+                case 1: MetricsView(store: store)
+                default: ControlView(store: store, images: images)
                 }
             }
-            .frame(height: 420)
+            .frame(height: activeTab == 0 && !alerts.isEmpty ? 468 : 420)
             .clipped()
 
             Rectangle().fill(Theme.divider).frame(height: 0.5)
@@ -1590,13 +1245,6 @@ struct PanelView: View {
             Text(stamp)
                 .font(.system(size: 12))
                 .foregroundColor(Theme.textMuted)
-            if !store.services.isEmpty {
-                Text("·")
-                    .foregroundColor(Theme.divider)
-                Text("\(store.services.count) services")
-                    .font(.system(size: 12))
-                    .foregroundColor(Theme.textMuted)
-            }
             Spacer()
             if store.fetching || store.fetchingStats {
                 ProgressView().scaleEffect(0.6).frame(width: 22, height: 18)
@@ -1632,9 +1280,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var timer: Timer?
     var eventMonitor: Any?
     var cancellable: AnyCancellable?
+    private var shownIcon: (online: Bool, alert: Bool)?
     let pollSecs = Double(ProcessInfo.processInfo.environment["SPARK_POLL_SECS"] ?? "") ?? 15
 
-    func makeMenuBarIcon(online: Bool) -> NSImage {
+    func makeMenuBarIcon(online: Bool, alert: Bool = false) -> NSImage {
         let size = NSSize(width: 18, height: 18)
         let img = NSImage(size: size, flipped: false) { rect in
             NSColor.black.setFill()
@@ -1652,7 +1301,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let pin4 = NSBezierPath(rect: NSRect(x: 16, y: 7, width: 2, height: 1.5))
             pin1.fill(); pin2.fill(); pin3.fill(); pin4.fill()
 
-            if online {
+            if alert, let ctx = NSGraphicsContext.current?.cgContext {
+                // An exclamation mark cut out of the chip.
+                ctx.setBlendMode(.clear)
+                ctx.fill(NSRect(x: 8, y: 8.5, width: 2, height: 4.5))
+                ctx.fill(NSRect(x: 8, y: 5.5, width: 2, height: 2))
+                ctx.setBlendMode(.normal)
+            } else if online {
                 if let ctx = NSGraphicsContext.current?.cgContext {
                     ctx.setBlendMode(.clear)
                     ctx.fillEllipse(in: NSRect(x: 10.5, y: 6.5, width: 4, height: 4))
@@ -1679,18 +1334,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             button.target = self
         }
 
-        cancellable = store.$reachable.receive(on: RunLoop.main).sink { [weak self] reachable in
-            guard let self else { return }
-            self.statusItem.button?.image = self.makeMenuBarIcon(online: reachable)
-        }
+        // objectWillChange fires before the new values land, so wait a moment and read them then.
+        cancellable = store.objectWillChange.merge(with: images.objectWillChange)
+            .debounce(for: .milliseconds(200), scheduler: RunLoop.main)
+            .sink { [weak self] _ in MainActor.assumeIsolated { self?.updateIcon() } }
 
         store.refresh()
         store.refreshStats()
+        Task { await images.refreshModels() }
         if let out = ProcessInfo.processInfo.environment["SPARK_SNAPSHOT"] { snapshot(to: out); return }
         timer = Timer.scheduledTimer(withTimeInterval: pollSecs, repeats: true) { [weak self] _ in
             self?.store.refresh()
             self?.store.refreshStats()
+            Task { @MainActor in await self?.images.refreshModels() }
         }
+    }
+
+    private func updateIcon() {
+        let alerts = store.alerts(main: images.main, switching: images.switching || images.busy != nil)
+        guard shownIcon == nil || shownIcon! != (store.reachable, !alerts.isEmpty) else { return }
+        shownIcon = (store.reachable, !alerts.isEmpty)
+        statusItem.button?.image = makeMenuBarIcon(online: store.reachable, alert: !alerts.isEmpty)
+        statusItem.button?.contentTintColor = alerts.isEmpty ? nil : .systemOrange
     }
 
     @objc func togglePopover(_ sender: Any?) {
@@ -1702,6 +1367,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             store.refreshStats()
             store.panelVisible = true
             store.refreshNow()
+            store.refreshTrends()
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             NSApp.activate(ignoringOtherApps: true)
             eventMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
@@ -1711,18 +1377,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     // Debug aid: SPARK_SNAPSHOT=/path.png renders the whole panel on one tab (SPARK_SNAPSHOT_TAB =
-    // dashboard, models, services or images; default models) once the scans have answered, writes it
+    // dashboard, metrics or control; default dashboard) once the scans have answered, writes it
     // as a PNG and quits. It draws through an offscreen window, so switches render as real controls.
     private func snapshot(to path: String) {
-        let tabs = ["dashboard": 0, "models": 1, "services": 2, "images": 3]
-        let tab = tabs[ProcessInfo.processInfo.environment["SPARK_SNAPSHOT_TAB"] ?? "models"] ?? 1
+        let tabs = ["dashboard": 0, "metrics": 1, "control": 2]
+        let tab = tabs[ProcessInfo.processInfo.environment["SPARK_SNAPSHOT_TAB"] ?? "dashboard"] ?? 0
         store.panelVisible = true
         store.refreshNow()
-        Task { await images.refreshModels(); await images.refreshStats() }
+        store.trendWindow = ProcessInfo.processInfo.environment["SPARK_SNAPSHOT_WINDOW"] ?? "24h"
+        store.refreshTrends()
         Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] t in
             MainActor.assumeIsolated {
             guard let self, self.store.dashboardData != nil, !self.store.services.isEmpty,
-                  self.store.now != nil, !self.images.models.isEmpty else { return }
+                  self.store.now != nil, !self.images.models.isEmpty, !self.store.trends.isEmpty else { return }
             t.invalidate()
             let hosting = NSHostingView(rootView: PanelView(store: self.store, images: self.images, initialTab: tab)
                 .environment(\.colorScheme, .dark))
