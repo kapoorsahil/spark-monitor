@@ -589,6 +589,8 @@ struct GPUInfo: Codable {
     var temp: Double? { metrics?["temp"]?.current }
     var power: Double? { metrics?["power"]?.current }
     var clockMhz: Double? { metrics?["clockMhz"]?.current }
+    var socTemp: Double? { metrics?["soc"]?.current }
+    var fanRpm: Double? { metrics?["fan"]?.current }
     var memUsedGB: Double? { metrics?["memory"]?.current }
     var memTotalGB: Double? { metrics?["memory"]?.total }
 }
@@ -1066,6 +1068,15 @@ struct DashboardView: View {
                              unit: "GB",
                              accent: memColor, dim: gpu?.memUsedGB == nil,
                              bar: gpu?.memUsedGB != nil ? memFraction : nil, barColor: memColor)
+                }
+                .fixedSize(horizontal: false, vertical: true)
+
+                // Cooling: the hottest SoC zone and the fastest fan. Blank when the tracker predates these metrics.
+                HStack(spacing: 8) {
+                    StatCard(icon: "flame",          label: "SoC",   value: gpu?.socTemp != nil ? "\(Int(gpu!.socTemp!))" : "—", unit: "°C", accent: Theme.amber, dim: gpu?.socTemp == nil)
+                    StatCard(icon: "fan",            label: "Fan",   value: gpu?.fanRpm != nil ? String(format: "%.0f", gpu!.fanRpm!) : "—", unit: "RPM", accent: Color(red: 0.55, green: 0.75, blue: 1.0), dim: gpu?.fanRpm == nil)
+                    Color.clear.frame(maxWidth: .infinity)
+                    Color.clear.frame(maxWidth: .infinity)
                 }
                 .fixedSize(horizontal: false, vertical: true)
 
