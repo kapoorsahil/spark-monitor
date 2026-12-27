@@ -90,6 +90,14 @@ final class ImageStore: ObservableObject {
               let reply = try? JSONDecoder().decode(ModelsReply.self, from: data) else { return }
         models = reply.models
         busy = reply.busy
+        // A pending "stop them first" question goes stale as soon as the model it was for is up or loading
+        // (started some other way, or by the confirm button), or when nothing it names is still running.
+        if let pending = swap {
+            let running: (String) -> Bool = { id in
+                reply.models.contains { $0.id == id && ($0.state == "on" || $0.state == "loading") }
+            }
+            if running(pending.modelId) || !pending.stopIds.contains(where: running) { swap = nil }
+        }
     }
 
     func refreshStats() async {
