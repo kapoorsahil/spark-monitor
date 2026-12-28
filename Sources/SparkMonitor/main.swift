@@ -702,8 +702,9 @@ final class Store: ObservableObject {
     @Published var trends: [String: Trends] = [:]   // by window, "24h" or "7d"
     @Published var trendWindow = "24h"
     @Published var trendsFailed = false
-    // Scans in a row with long waits; one slow prompt is not worth an alert.
-    private var slowScans = 0
+    @Published var board: Board?
+    @Published var boardFailed = false
+    private var boardFailures = 0
     // Set by the app delegate; the live card polls only while the panel is open.
     var panelVisible = false
 
@@ -779,7 +780,6 @@ final class Store: ObservableObject {
                 self.fetchingStats = false
                 if let result {
                     self.dashboardData = result
-                    self.slowScans = (self.recentWait ?? 0) >= 10 ? self.slowScans + 1 : 0
                     if let ls = result.litellm { self.modelStates["litellm"] = (ls == "active") }
                 }
             }
@@ -831,39 +831,32 @@ final class Store: ObservableObject {
         }.resume()
     }
 
-    // MARK: Alerts
+    // MARK: Board
+
+    func refreshBoard() {
+        guard let url = URL(string: "http://\(httpHost):3737/api/dashboard") else { return }
+        var req = URLRequest(url: url); req.timeoutInterval = 5
+        URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
+            let board = data.flatMap { try? JSONDecoder().decode(Board.self, from: $0) }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                // One missed request keeps the last board; two in a row mean it is out of date.
+                self.boardFailures = board == nil ? self.boardFailures + 1 : 0
+                if let board { self.board = board; self.boardFailed = false }
+                else if self.boardFailures >= self.offlineThreshold { self.board = nil; self.boardFailed = true }
+            }
+        }.resume()
+    }
+
+    var alerts: [SparkAlert] {
+        // The header already says when the DGX is offline, and everything here would be out of date.
+        guard reachable else { return [] }
+        if boardFailed { return [SparkAlert(text: "Monitor is not answering", opensControl: false)] }
+        return board?.alerts ?? []
+    }
 
     func server(on main: ImageModelInfo?) -> RunningModel? {
         dashboardData?.fleet?.running.first { $0.port == main?.port ?? 8889 }
-    }
-
-    // The last minute's average wait. The monitor keeps the last value while idle, so old ones don't count.
-    private var recentWait: Double? {
-        guard let m = dashboardData?.gpu?.metrics?["ttft"], let at = m.currentAt else { return nil }
-        let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        guard let d = f.date(from: at), Date().timeIntervalSince(d) < 120 else { return nil }
-        return m.current
-    }
-
-    func alerts(main: ImageModelInfo?, switching: Bool) -> [SparkAlert] {
-        // The header already says when the DGX is offline, and everything here would be out of date.
-        guard reachable, let data = dashboardData else { return [] }
-        var i = AlertInput()
-        let server = server(on: main)
-        if let main, !switching {
-            i.mainState = main.state
-            i.mainLabel = main.label
-            if let server, main.state != "on", main.state != "loading", server.container != main.id {
-                i.standIn = server.container.isEmpty ? server.name : server.container
-            }
-            i.serverStuck = server.map { !$0.healthy && $0.uptime >= 1200 } ?? false
-        }
-        i.routerOff = modelStates["litellm"] == false
-        i.gpuTemp = data.gpu?.temp
-        i.memFreeGB = data.host?.memAvailGB
-        i.diskFreePct = data.host?.diskFreePct
-        i.slowWait = slowScans >= 4 ? recentWait : nil
-        return sparkAlerts(i)
     }
 
     // MARK: Model toggle
@@ -1020,27 +1013,6 @@ struct DashboardView: View {
     var alerts: [SparkAlert] = []
     var openControl: () -> Void = {}
 
-    private var gpu: GPUInfo? { store.dashboardData?.gpu }
-    private var tokens: TokenStats? { store.dashboardData?.stats }
-
-    private var todayGen: Int {
-        let today = todayDateStr()
-        return store.dashboardData?.daily?.rows?.first(where: { $0.date == today })?.generation ?? 0
-    }
-
-    private var gen7: Int {
-        (store.dashboardData?.daily?.rows ?? []).suffix(7).reduce(0) { $0 + ($1.generation ?? 0) }
-    }
-
-    private var memFraction: Double {
-        guard let g = gpu, let used = g.memUsedGB, let total = g.memTotalGB, total > 0 else { return 0 }
-        return min(used / total, 1.0)
-    }
-
-    private var memColor: Color {
-        memFraction > 0.85 ? Theme.red : memFraction > 0.65 ? Theme.amber : Theme.green
-    }
-
     var body: some View {
         content
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -1053,51 +1025,28 @@ struct DashboardView: View {
     }
 
     var content: some View {
+        ScrollView(showsIndicators: false) {
             VStack(alignment: .leading, spacing: 14) {
                 AlertLine(alerts: alerts, openControl: openControl)
                 if let now = store.now, now.configured ?? false {
-                    sectionLabel("LIVE")
+                    Text("LIVE")
+                        .font(.system(size: 11, weight: .bold))
+                        .tracking(1.0)
+                        .foregroundColor(Theme.textMuted.opacity(0.7))
+                        .padding(.top, 2)
                     LiveCard(now: now)
                 }
-                sectionLabel("GPU")
-                HStack(spacing: 8) {
-                    StatCard(icon: "cpu",            label: "Util",  value: gpu?.util  != nil ? "\(Int(gpu!.util!))" : "—",  unit: "%",  accent: Theme.green,  dim: gpu == nil)
-                    StatCard(icon: "thermometer",    label: "Temp",  value: gpu?.temp  != nil ? "\(Int(gpu!.temp!))" : "—",  unit: "°C", accent: Theme.amber,  dim: gpu == nil)
-                    StatCard(icon: "bolt.fill",      label: "Power", value: gpu?.power != nil ? String(format: "%.0f", gpu!.power!) : "—", unit: "W", accent: Color(red: 0.55, green: 0.75, blue: 1.0), dim: gpu == nil)
-                    StatCard(icon: "memorychip",     label: "Mem",   value: gpu?.memUsedGB != nil ? String(format: "%.0f", gpu!.memUsedGB!) : "—",
-                             unit: "GB",
-                             accent: memColor, dim: gpu?.memUsedGB == nil,
-                             bar: gpu?.memUsedGB != nil ? memFraction : nil, barColor: memColor)
-                }
-                .fixedSize(horizontal: false, vertical: true)
-
-                // Cooling: the hottest SoC zone and the fastest fan. Blank when the tracker predates these metrics.
-                HStack(spacing: 8) {
-                    StatCard(icon: "flame",          label: "SoC",   value: gpu?.socTemp != nil ? "\(Int(gpu!.socTemp!))" : "—", unit: "°C", accent: Theme.amber, dim: gpu?.socTemp == nil)
-                    StatCard(icon: "fan",            label: "Fan",   value: gpu?.fanRpm != nil ? String(format: "%.0f", gpu!.fanRpm!) : "—", unit: "RPM", accent: Color(red: 0.55, green: 0.75, blue: 1.0), dim: gpu?.fanRpm == nil)
-                    Color.clear.frame(maxWidth: .infinity)
-                    Color.clear.frame(maxWidth: .infinity)
-                }
-                .fixedSize(horizontal: false, vertical: true)
-
-                sectionLabel("TOKENS")
-                HStack(spacing: 8) {
-                    StatCard(icon: "sun.max",                      label: "Today",    value: fmtTokens(todayGen),                                unit: "",  accent: Theme.green,   dim: todayGen == 0)
-                    StatCard(icon: "calendar",                     label: "7 days",   value: fmtTokens(gen7),                                    unit: "",  accent: Theme.amber,   dim: gen7 == 0)
-                    StatCard(icon: "chart.line.uptrend.xyaxis",   label: "All",      value: fmtTokens(tokens?.totalGen ?? 0),                    unit: "",  accent: Color(red: 0.55, green: 0.75, blue: 1.0), dim: tokens == nil)
-                    StatCard(icon: "bolt.horizontal",              label: "Cache",    value: tokens?.cacheHitRate != nil ? "\(tokens!.cacheHitRate!)" : "—", unit: "%", accent: Color(red: 0.80, green: 0.55, blue: 1.0), dim: tokens == nil)
-                }
-                .fixedSize(horizontal: false, vertical: true)
-
-                if store.dashboardData == nil {
+                if let board = store.board {
+                    ForEach(board.sections, id: \.title) { BoardSectionView(section: $0) }
+                } else {
                     HStack {
                         Spacer()
-                        if store.fetchingStats {
-                            ProgressView().scaleEffect(0.7)
-                        } else {
-                            Text("No data yet")
+                        if store.boardFailed {
+                            Text("No data from the monitor")
                                 .font(.system(size: 13))
                                 .foregroundColor(Theme.textMuted)
+                        } else {
+                            ProgressView().scaleEffect(0.7)
                         }
                         Spacer()
                     }
@@ -1105,15 +1054,7 @@ struct DashboardView: View {
                 }
             }
             .padding(16)
-    }
-
-    @ViewBuilder
-    func sectionLabel(_ text: String) -> some View {
-        Text(text)
-            .font(.system(size: 11, weight: .bold))
-            .tracking(1.0)
-            .foregroundColor(Theme.textMuted.opacity(0.7))
-            .padding(.top, 2)
+        }
     }
 }
 
@@ -1178,7 +1119,7 @@ struct PanelView: View {
         if let test = ProcessInfo.processInfo.environment["SPARK_SNAPSHOT_ALERT"] {
             return [SparkAlert(text: test, opensControl: true)]
         }
-        return store.alerts(main: images.main, switching: images.switching || images.busy != nil)
+        return store.alerts
     }
 
     var body: some View {
@@ -1194,7 +1135,7 @@ struct PanelView: View {
                 default: ControlView(store: store, images: images)
                 }
             }
-            .frame(height: activeTab == 0 && !alerts.isEmpty ? 468 : 420)
+            .frame(height: activeTab == 0 && !alerts.isEmpty ? 548 : 500)
             .clipped()
 
             Rectangle().fill(Theme.divider).frame(height: 0.5)
@@ -1246,7 +1187,7 @@ struct PanelView: View {
             if store.fetching || store.fetchingStats {
                 ProgressView().scaleEffect(0.6).frame(width: 22, height: 18)
             } else {
-                Button(action: { store.refresh(); store.refreshStats() }) {
+                Button(action: { store.refresh(); store.refreshStats(); store.refreshBoard() }) {
                     Image(systemName: "arrow.clockwise")
                         .font(.system(size: 13))
                 }.buttonStyle(.plain).foregroundColor(Theme.textMuted)
@@ -1338,17 +1279,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         store.refresh()
         store.refreshStats()
+        store.refreshBoard()
         Task { await images.refreshModels() }
         if let out = ProcessInfo.processInfo.environment["SPARK_SNAPSHOT"] { snapshot(to: out); return }
         timer = Timer.scheduledTimer(withTimeInterval: pollSecs, repeats: true) { [weak self] _ in
             self?.store.refresh()
             self?.store.refreshStats()
+            self?.store.refreshBoard()
             Task { @MainActor in await self?.images.refreshModels() }
         }
     }
 
     private func updateIcon() {
-        let alerts = store.alerts(main: images.main, switching: images.switching || images.busy != nil)
+        let alerts = store.alerts
         guard shownIcon == nil || shownIcon! != (store.reachable, !alerts.isEmpty) else { return }
         shownIcon = (store.reachable, !alerts.isEmpty)
         statusItem.button?.image = makeMenuBarIcon(online: store.reachable, alert: !alerts.isEmpty)
@@ -1362,6 +1305,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             store.refresh()
             store.refreshStats()
+            store.refreshBoard()
             store.panelVisible = true
             store.refreshNow()
             store.refreshTrends()
@@ -1386,7 +1330,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] t in
             MainActor.assumeIsolated {
             guard let self, self.store.dashboardData != nil, !self.store.services.isEmpty,
-                  self.store.now != nil, !self.images.models.isEmpty, !self.store.trends.isEmpty else { return }
+                  self.store.board != nil, self.store.now != nil, !self.images.models.isEmpty, !self.store.trends.isEmpty else { return }
             t.invalidate()
             let hosting = NSHostingView(rootView: PanelView(store: self.store, images: self.images, initialTab: tab)
                 .environment(\.colorScheme, .dark))
