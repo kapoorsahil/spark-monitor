@@ -21,15 +21,17 @@ struct BoardCard: Decodable {
     let dim: Bool?
     let bar: Double?                // 0...1
 
-    var color: Color {
-        switch accent {
-        case "green":  return Theme.green
-        case "amber":  return Theme.amber
-        case "red":    return Theme.red
-        case "blue":   return Color(red: 0.55, green: 0.75, blue: 1.0)
-        case "purple": return Color(red: 0.80, green: 0.55, blue: 1.0)
-        default:       return Theme.textMuted
-        }
+    var color: Color { paletteColor(accent) }
+}
+
+func paletteColor(_ name: String?) -> Color {
+    switch name {
+    case "green":  return Theme.green
+    case "amber":  return Theme.amber
+    case "red":    return Theme.red
+    case "blue":   return Color(red: 0.55, green: 0.75, blue: 1.0)
+    case "purple": return Color(red: 0.80, green: 0.55, blue: 1.0)
+    default:       return Theme.textMuted
     }
 }
 

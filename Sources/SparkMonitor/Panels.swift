@@ -61,10 +61,11 @@ struct AlertLine: View {
 struct Sparkline: View {
     let values: [Double]
     let color: Color
+    var peak: Double? = nil         // shared scale when several lines overlap
 
     var body: some View {
         GeometryReader { g in
-            let top = max(values.max() ?? 0, 1)
+            let top = max(peak ?? values.max() ?? 0, 1)
             Path { p in
                 let h = g.size.height, w = g.size.width
                 guard values.count > 1 else {
@@ -88,6 +89,46 @@ struct LiveCard: View {
     private var active: Bool { up && ((now.running ?? 0) > 0 || (now.tokPerSec ?? 0) > 0) }
 
     var body: some View {
+        Group {
+            if let lines = now.lines, !lines.isEmpty { graph(lines) } else { single }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Theme.surface))
+    }
+
+    // Every model in one graph on one scale, each in its own colour.
+    private func graph(_ lines: [LiveLine]) -> some View {
+        let peak = lines.flatMap(\.series).max()
+        return VStack(alignment: .leading, spacing: 6) {
+            // Two names to a row, so more models add little height.
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 16), GridItem(.flexible())], spacing: 4) {
+                ForEach(lines, id: \.name) { line in
+                    HStack(spacing: 6) {
+                        Circle().fill(paletteColor(line.accent)).frame(width: 7, height: 7)
+                        Text(line.name)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(Theme.textPrimary)
+                            .lineLimit(1)
+                        Spacer()
+                        Text(fmtRate(line.tokPerSec))
+                            .font(.system(size: 13, weight: .bold).monospacedDigit())
+                            .foregroundColor(line.tokPerSec > 0 ? Theme.textPrimary : Theme.textMuted)
+                        Text("tok/s")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundColor(Theme.textMuted)
+                    }
+                }
+            }
+            ZStack {
+                ForEach(lines, id: \.name) { Sparkline(values: $0.series, color: paletteColor($0.accent), peak: peak) }
+            }
+            .frame(height: 30)
+        }
+    }
+
+    private var single: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 7) {
                 Circle().fill(!up ? Theme.red : active ? Theme.green : Theme.textMuted).frame(width: 8, height: 8)
@@ -116,10 +157,6 @@ struct LiveCard: View {
                 }
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 12).fill(Theme.surface))
     }
 }
 

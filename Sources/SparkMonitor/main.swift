@@ -672,6 +672,14 @@ struct NowInfo: Codable {
     var tokPerSec: Double? = nil
     var peak: Double? = nil
     var series: [Double]? = nil
+    var lines: [LiveLine]? = nil    // one per model server that is up
+}
+
+struct LiveLine: Codable {
+    let name: String
+    let accent: String?
+    let tokPerSec: Double
+    let series: [Double]
 }
 
 // MARK: - Helpers
@@ -968,7 +976,7 @@ struct StatCard: View {
     var barColor: Color = Theme.green
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 5) {
                 Image(systemName: icon)
                     .font(.system(size: 11))
@@ -980,7 +988,7 @@ struct StatCard: View {
             }
             HStack(alignment: .lastTextBaseline, spacing: 3) {
                 Text(value)
-                    .font(.system(size: 22, weight: .bold).monospacedDigit())
+                    .font(.system(size: 18, weight: .bold).monospacedDigit())
                     .foregroundColor(dim ? Theme.textMuted : Theme.textPrimary)
                     .lineLimit(1).minimumScaleFactor(0.6)
                     .layoutPriority(1)
@@ -1001,8 +1009,8 @@ struct StatCard: View {
                 .frame(height: 4)
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(RoundedRectangle(cornerRadius: 12).fill(Theme.surface))
     }
@@ -1026,7 +1034,7 @@ struct DashboardView: View {
 
     var content: some View {
         ScrollView(showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 10) {
                 AlertLine(alerts: alerts, openControl: openControl)
                 if let now = store.now, now.configured ?? false {
                     Text("LIVE")
@@ -1135,7 +1143,7 @@ struct PanelView: View {
                 default: ControlView(store: store, images: images)
                 }
             }
-            .frame(height: activeTab == 0 && !alerts.isEmpty ? 548 : 500)
+            .frame(height: activeTab == 0 && !alerts.isEmpty ? 528 : 480)
             .clipped()
 
             Rectangle().fill(Theme.divider).frame(height: 0.5)
